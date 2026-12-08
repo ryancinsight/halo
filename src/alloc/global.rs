@@ -12,6 +12,7 @@
 //! deallocation after the scope (which is generally not true for branded allocators).
 
 use crate::alloc::GhostAlloc;
+use crate::concurrency::current_thread_hash;
 use crate::GhostToken;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
@@ -32,11 +33,13 @@ pub struct DispatchGlobalAlloc;
 struct ScopedAdapter<'a, 'brand, A: GhostAlloc<'brand>> {
     allocator: &'a A,
     token: &'a GhostToken<'brand>,
+    shard_hint: usize,
 }
 
 unsafe impl<'a, 'brand, A: GhostAlloc<'brand>> GlobalAlloc for ScopedAdapter<'a, 'brand, A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        match self.allocator.allocate(self.token, layout) {
+        // Use allocate_in with the cached shard hint to avoid internal TLS lookups
+        match self.allocator.allocate_in(self.token, layout, Some(self.shard_hint)) {
             Ok(ptr) => ptr.as_ptr(),
             Err(_) => core::ptr::null_mut(),
         }
@@ -135,9 +138,14 @@ where
     A: GhostAlloc<'brand>,
     F: FnOnce() -> R,
 {
+    // Compute the shard hint once for this scope.
+    // This allows the allocator to skip internal TLS/hashing operations.
+    let shard_hint = current_thread_hash();
+
     let adapter = ScopedAdapter {
         allocator,
         token,
+        shard_hint,
     };
 
     // Construct fat pointer to dyn GlobalAlloc

@@ -5,45 +5,29 @@
 //! or concurrent access via `GhostAlloc`.
 
 use crate::{GhostToken, GhostCell};
+use crate::token::traits::GhostBorrow;
 use crate::alloc::{GhostAlloc, AllocError};
-use crate::concurrency::CachePadded;
+use crate::alloc::page::{PAGE_SIZE, align_up};
 use crate::alloc::rseq::{self, MAX_CPUS};
+use crate::alloc::segregated::size_class::{SLAB_CLASS_COUNT, get_size_class_index, get_block_size};
+use crate::concurrency::{CachePadded, SHARD_COUNT, SHARD_MASK, current_shard_index};
 use core::alloc::Layout;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::alloc::{alloc, dealloc};
-use std::cell::Cell;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::thread;
+use std::cell::UnsafeCell;
 
-// Constants
-const PAGE_SIZE: usize = 4096;
-const MAX_SMALL_SIZE: usize = 2048; // Anything larger goes to global allocator
-
-// Sharding constants for Thread-Local Caching (TLH)
-const SHARD_COUNT: usize = 32;
-const SHARD_MASK: usize = SHARD_COUNT - 1;
+// Unique Thread ID generator for Page Ownership
+static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
-    /// Caches the shard index for the current thread to avoid re-hashing.
-    static THREAD_SHARD_INDEX: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Caches a unique 64-bit ID for the current thread.
+    static LOCAL_THREAD_ID: u64 = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Helper to get the current thread's shard index.
 #[inline(always)]
-fn current_shard_index() -> usize {
-    THREAD_SHARD_INDEX.with(|idx| {
-        if let Some(i) = idx.get() {
-            i
-        } else {
-            let mut hasher = DefaultHasher::new();
-            thread::current().id().hash(&mut hasher);
-            let i = (hasher.finish() as usize) & SHARD_MASK;
-            idx.set(Some(i));
-            i
-        }
-    })
+fn current_thread_id() -> u64 {
+    LOCAL_THREAD_ID.with(|id| *id)
 }
 
 // Tag constants for ABA prevention in free list
@@ -51,27 +35,42 @@ const TAG_SHIFT: usize = 32;
 const INDEX_MASK: usize = (1 << TAG_SHIFT) - 1;
 const NONE: usize = INDEX_MASK;
 
+// Page State Constants
+const STATE_DETACHED: usize = 0;
+const STATE_LOCKED: usize = 1;
+const STATE_IN_LIST: usize = 2;
+const STATE_FULL: usize = 3;
+
 /// A memory page containing blocks of a specific size.
 ///
 /// This struct is embedded at the START of the allocated 4KB page.
 #[repr(C)]
-struct Page {
-    next: AtomicUsize, // Linked list of pages
+pub(crate) struct Page {
+    next: AtomicUsize, // Linked list of available pages (Stack link)
+    all_next: AtomicUsize, // Linked list of all pages (for Drop/Compact)
     block_size: usize,
-    free_head: AtomicUsize, // Index of the first free block (relative to first block)
+    remote_free_head: AtomicUsize, // Stack of blocks freed by other threads (Atomic)
+    local_free_head: UnsafeCell<usize>, // Stack of blocks available for local allocation (Non-Atomic)
     capacity: usize,
     allocated_count: AtomicUsize,
     shard_index: usize,
+    in_stack: AtomicUsize, // STATE_DETACHED, etc.
+    owner_thread: AtomicU64, // Unique ID of the thread that owns `local_free_head`
     // Padding to ensure the header size is a multiple of cache line (128 bytes)
     // to prevent false sharing between the header (metadata) and the first block (user data).
-    // Current size: 8 + 8 + 8 + 8 + 8 + 8 = 48 bytes (on 64-bit).
-    // We need 80 bytes of padding.
-    _padding: [u8; 80],
+    // Current size: 10*8 = 80 bytes (on 64-bit).
+    // We need 48 bytes of padding.
+    _padding: [u8; 48],
 }
+
+// Safety: `local_free_head` is only accessed by the thread that owns the Page (removed from `heads`).
+// `remote_free_head` is Atomic.
+unsafe impl Sync for Page {}
 
 impl Page {
     /// Allocates a new 4KB page and initializes it as a Page with blocks of `block_size`.
-    fn new(block_size: usize, next_ptr: usize, shard_index: usize) -> Option<NonNull<Page>> {
+    /// `next_ptr` is for `all_next` list. `next` (available stack) is initialized to 0 (detached).
+    fn new(block_size: usize, next_all_ptr: usize, shard_index: usize) -> Option<NonNull<Page>> {
         // Ensure alignment is 4KB so we can find the header via masking
         let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).ok()?;
 
@@ -81,114 +80,103 @@ impl Page {
                 return None;
             }
 
-            let page_ptr = ptr as *mut Page;
-
-            // Calculate where blocks start
-            let header_size = std::mem::size_of::<Page>();
-            let mut start_offset = header_size;
-
-            let align_mask = block_size - 1;
-            if (start_offset & align_mask) != 0 {
-                start_offset = (start_offset + align_mask) & !align_mask;
-            }
-
-            if start_offset >= PAGE_SIZE {
-                dealloc(ptr, layout);
-                return None;
-            }
-
-            let available_bytes = PAGE_SIZE - start_offset;
-            let capacity = available_bytes / block_size;
-
-            if capacity == 0 {
-                dealloc(ptr, layout);
-                return None;
-            }
-
-            // Initialize free list
-            // Blocks are indexed 0..capacity.
-            // We write the index of the next free block into the block memory itself (as u32).
-            let base_ptr = ptr.add(start_offset);
-            for i in 0..capacity - 1 {
-                let block_ptr = base_ptr.add(i * block_size);
-                *(block_ptr as *mut u32) = (i + 1) as u32;
-            }
-            let last_block_ptr = base_ptr.add((capacity - 1) * block_size);
-            *(last_block_ptr as *mut u32) = NONE as u32;
-
-            // Write the header
-            // Note: free_head starts at 0 with tag 0.
-            std::ptr::write(page_ptr, Page {
-                next: AtomicUsize::new(next_ptr),
-                block_size,
-                free_head: AtomicUsize::new(0),
-                capacity,
-                allocated_count: AtomicUsize::new(0),
-                shard_index,
-                _padding: [0; 80],
-            });
-
-            Some(NonNull::new_unchecked(page_ptr))
-        }
-    }
-
-    /// Allocates a block (Concurrent/Atomic path).
-    fn alloc_atomic(&self) -> Option<NonNull<u8>> {
-        let mut current = self.free_head.load(Ordering::Acquire);
-        loop {
-            let (idx, tag) = Self::unpack(current);
-            if idx == NONE {
-                return None;
-            }
-
-            unsafe {
-                let block_ptr = self.get_block_ptr(idx);
-                let next_idx = *(block_ptr as *const u32) as usize;
-
-                let new_tag = tag.wrapping_add(1);
-                let new_head = Self::pack(next_idx, new_tag);
-
-                match self.free_head.compare_exchange_weak(
-                    current,
-                    new_head,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => return Some(NonNull::new_unchecked(block_ptr)),
-                    Err(actual) => current = actual,
+            match Self::init_from_ptr(ptr, block_size, next_all_ptr, shard_index) {
+                Some(p) => Some(p),
+                None => {
+                    dealloc(ptr, layout);
+                    None
                 }
             }
         }
     }
 
-    /// Allocates a block (Exclusive/Mutable path).
-    /// Safe because we have exclusive access to the Page (via &mut Page).
-    fn alloc_mut(&mut self) -> Option<NonNull<u8>> {
-        let current = *self.free_head.get_mut();
-        let (idx, tag) = Self::unpack(current);
+    /// Initializes a page at the given pointer.
+    ///
+    /// # Safety
+    /// `ptr` must be valid, at least PAGE_SIZE bytes, and aligned to PAGE_SIZE.
+    pub(crate) unsafe fn init_from_ptr(
+        ptr: *mut u8,
+        block_size: usize,
+        next_all_ptr: usize,
+        shard_index: usize
+    ) -> Option<NonNull<Page>> {
+        let page_ptr = ptr as *mut Page;
 
-        if idx == NONE {
+        // Calculate where blocks start
+        let header_size = std::mem::size_of::<Page>();
+        let start_offset = align_up(header_size, block_size);
+
+        if start_offset >= PAGE_SIZE {
             return None;
         }
 
-        unsafe {
-            let block_ptr = self.get_block_ptr(idx);
-            let next_idx = *(block_ptr as *const u32) as usize;
+        let available_bytes = PAGE_SIZE - start_offset;
+        let capacity = available_bytes / block_size;
 
-            let new_tag = tag.wrapping_add(1);
-            let new_head = Self::pack(next_idx, new_tag);
-
-            *self.free_head.get_mut() = new_head;
-            Some(NonNull::new_unchecked(block_ptr))
+        if capacity == 0 {
+            return None;
         }
+
+        // Initialize free list
+        // Blocks are indexed 0..capacity.
+        // We write the index of the next free block into the block memory itself (as u32).
+        let base_ptr = ptr.add(start_offset);
+        for i in 0..capacity - 1 {
+            let block_ptr = base_ptr.add(i * block_size);
+            *(block_ptr as *mut u32) = (i + 1) as u32;
+        }
+        let last_block_ptr = base_ptr.add((capacity - 1) * block_size);
+        *(last_block_ptr as *mut u32) = NONE as u32;
+
+        // Write the header
+        // Note: local_free_head starts at 0. remote_free_head at NONE.
+        std::ptr::write(page_ptr, Page {
+            next: AtomicUsize::new(0), // Initially detached from available stack
+            all_next: AtomicUsize::new(next_all_ptr),
+            block_size,
+            remote_free_head: AtomicUsize::new(NONE),
+            local_free_head: UnsafeCell::new(0),
+            capacity,
+            allocated_count: AtomicUsize::new(0),
+            shard_index,
+            in_stack: AtomicUsize::new(STATE_DETACHED), // Initially detached
+            owner_thread: AtomicU64::new(current_thread_id()),
+            _padding: [0; 48],
+        });
+
+        Some(NonNull::new_unchecked(page_ptr))
     }
 
-    /// Deallocates a block (Concurrent/Atomic path).
-    unsafe fn dealloc_atomic(&self, ptr: NonNull<u8>) {
+    /// Allocates a block from the local free list.
+    /// If empty, steals from the remote free list.
+    /// Requires exclusive access to `local_free_head` (guaranteed by popping page from `heads`).
+    unsafe fn alloc_local(&self) -> Option<NonNull<u8>> {
+        let head_ptr = self.local_free_head.get();
+        let mut idx = *head_ptr;
+
+        if idx == NONE {
+            // Steal remote
+            let remote_val = self.remote_free_head.swap(NONE, Ordering::AcqRel);
+            let (remote_idx, _) = Self::unpack(remote_val);
+            if remote_idx == NONE {
+                return None;
+            }
+            idx = remote_idx;
+        }
+
+        let block_ptr = self.get_block_ptr(idx);
+        let next_idx = *(block_ptr as *const u32) as usize;
+        *head_ptr = next_idx;
+
+        Some(NonNull::new_unchecked(block_ptr))
+    }
+
+    /// Deallocates a block to the remote free list (Atomic).
+    unsafe fn dealloc_remote(&self, ptr: NonNull<u8>) {
         let idx = self.get_block_index(ptr);
         let block_ptr = ptr.as_ptr();
 
-        let mut current = self.free_head.load(Ordering::Acquire);
+        let mut current = self.remote_free_head.load(Ordering::Acquire);
         loop {
             let (curr_head_idx, tag) = Self::unpack(current);
             let new_tag = tag.wrapping_add(1);
@@ -197,7 +185,7 @@ impl Page {
             // Link this block to current head
             *(block_ptr as *mut u32) = curr_head_idx as u32;
 
-            match self.free_head.compare_exchange_weak(
+            match self.remote_free_head.compare_exchange_weak(
                 current,
                 new_head,
                 Ordering::AcqRel,
@@ -209,19 +197,14 @@ impl Page {
         }
     }
 
-    /// Deallocates a block (Exclusive/Mutable path).
-    unsafe fn dealloc_mut(&mut self, ptr: NonNull<u8>) {
+    /// Deallocates a block to the local free list (Exclusive).
+    unsafe fn dealloc_local(&self, ptr: NonNull<u8>) {
         let idx = self.get_block_index(ptr);
         let block_ptr = ptr.as_ptr();
+        let head_ptr = self.local_free_head.get();
 
-        let current = *self.free_head.get_mut();
-        let (curr_head_idx, tag) = Self::unpack(current);
-
-        let new_tag = tag.wrapping_add(1);
-        let new_head = Self::pack(idx, new_tag);
-
-        *(block_ptr as *mut u32) = curr_head_idx as u32;
-        *self.free_head.get_mut() = new_head;
+        *(block_ptr as *mut u32) = *head_ptr as u32;
+        *head_ptr = idx;
     }
 
     // --- Helpers ---
@@ -229,8 +212,7 @@ impl Page {
     unsafe fn get_block_ptr(&self, idx: usize) -> *mut u8 {
         let page_addr = self as *const Page as usize;
         let header_size = std::mem::size_of::<Page>();
-        let align_mask = self.block_size - 1;
-        let start_offset = (header_size + align_mask) & !align_mask;
+        let start_offset = align_up(header_size, self.block_size);
         let block_offset = start_offset + idx * self.block_size;
         (page_addr + block_offset) as *mut u8
     }
@@ -239,8 +221,7 @@ impl Page {
         let page_addr = self as *const Page as usize;
         let ptr_addr = ptr.as_ptr() as usize;
         let header_size = std::mem::size_of::<Page>();
-        let align_mask = self.block_size - 1;
-        let start_offset = (header_size + align_mask) & !align_mask;
+        let start_offset = align_up(header_size, self.block_size);
         let offset = ptr_addr - page_addr - start_offset;
         offset / self.block_size
     }
@@ -262,20 +243,21 @@ impl Page {
 
 /// Internal state of the slab allocator.
 struct SlabState {
-    // Array of page lists, one for each size class (powers of 2, starting at 8)
-    // Stored as AtomicUsize (pointers to Page) to support shared access.
-    // CachePadded to prevent false sharing between heads of different size classes.
-    // Sharded by thread ID to reduce contention.
-    heads: [[CachePadded<AtomicUsize>; SHARD_COUNT]; 9],
+    // Array of available page lists (Treiber Stack), one for each size class.
+    // Stored as AtomicUsize (pointers to Page).
+    heads: [[CachePadded<AtomicUsize>; SHARD_COUNT]; SLAB_CLASS_COUNT],
+    // Array of all page lists, one for each size class.
+    // Used for memory reclamation on Drop.
+    all_heads: [[CachePadded<AtomicUsize>; SHARD_COUNT]; SLAB_CLASS_COUNT],
 
     // Per-CPU caches for RSEQ optimization.
-    cpu_caches: Box<[[CachePadded<rseq::RseqCache>; MAX_CPUS]; 9]>,
+    cpu_caches: Box<[[CachePadded<rseq::RseqCache>; MAX_CPUS]; SLAB_CLASS_COUNT]>,
 }
 
 impl SlabState {
     fn new() -> Self {
         // Use Vec to allocate on heap to avoid stack overflow, then convert to Box
-        let cpu_caches_vec: Vec<[CachePadded<rseq::RseqCache>; MAX_CPUS]> = (0..9).map(|_| {
+        let cpu_caches_vec: Vec<[CachePadded<rseq::RseqCache>; MAX_CPUS]> = (0..SLAB_CLASS_COUNT).map(|_| {
             core::array::from_fn(|_| CachePadded::new(rseq::RseqCache::new()))
         }).collect();
 
@@ -283,25 +265,9 @@ impl SlabState {
 
         Self {
             heads: core::array::from_fn(|_| core::array::from_fn(|_| CachePadded::new(AtomicUsize::new(0)))),
+            all_heads: core::array::from_fn(|_| core::array::from_fn(|_| CachePadded::new(AtomicUsize::new(0)))),
             cpu_caches,
         }
-    }
-
-    fn get_class_index(size: usize) -> Option<usize> {
-        if size <= 8 { return Some(0); }
-        if size > MAX_SMALL_SIZE { return None; }
-
-        let mut idx = 0;
-        let mut s = 8;
-        while s < size {
-            s <<= 1;
-            idx += 1;
-        }
-        Some(idx)
-    }
-
-    fn get_block_size(class_idx: usize) -> usize {
-        8 << class_idx
     }
 }
 
@@ -309,13 +275,13 @@ impl Drop for SlabState {
     fn drop(&mut self) {
         unsafe {
             let layout = Layout::from_size_align_unchecked(PAGE_SIZE, PAGE_SIZE);
-            for class_heads in &mut self.heads {
+            for class_heads in &mut self.all_heads {
                 for head_atomic in class_heads {
                     // We have exclusive access in Drop, so we can use load(Relaxed) or get_mut
                     let mut page_ptr_val = *head_atomic.get_mut();
                     while page_ptr_val != 0 {
                         let page = &mut *(page_ptr_val as *mut Page);
-                        let next_val = *page.next.get_mut(); // AtomicUsize::get_mut is safe here
+                        let next_val = *page.all_next.get_mut(); // Iterate all_next list
 
                         // Drop the page memory
                         dealloc(page_ptr_val as *mut u8, layout);
@@ -326,6 +292,42 @@ impl Drop for SlabState {
             // Note: blocks in cpu_caches are from pages.
             // Since we freed all pages above, we don't need to free individual blocks in cpu_caches.
             // (The pointers in cpu_caches are now dangling, but the memory is freed via pages).
+        }
+    }
+}
+
+// --- Stack / List Helpers ---
+
+unsafe fn push_page(head_atomic: &AtomicUsize, page_ptr: NonNull<Page>) {
+    let page = page_ptr.as_ref();
+    let mut current = head_atomic.load(Ordering::Acquire);
+    loop {
+        page.next.store(current, Ordering::Relaxed);
+        match head_atomic.compare_exchange_weak(
+            current,
+            page_ptr.as_ptr() as usize,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+unsafe fn push_all_list(head_atomic: &AtomicUsize, page_ptr: NonNull<Page>) {
+    let page = page_ptr.as_ref();
+    let mut current = head_atomic.load(Ordering::Acquire);
+    loop {
+        page.all_next.store(current, Ordering::Relaxed);
+        match head_atomic.compare_exchange_weak(
+            current,
+            page_ptr.as_ptr() as usize,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
         }
     }
 }
@@ -357,14 +359,41 @@ impl<'brand> BrandedSlab<'brand> {
         }
     }
 
+    /// Injects a pre-initialized page into the slab allocator.
+    ///
+    /// # Safety
+    /// The page must be valid, initialized via `Page::init_from_ptr`, and not currently in any list.
+    pub unsafe fn inject_page(&self, token: &mut GhostToken<'brand>, page_ptr: NonNull<u8>) {
+        let page = (page_ptr.as_ptr() as *mut Page).as_mut().unwrap();
+        let size = page.block_size;
+
+        let state = self.state.borrow_mut(token);
+
+        if let Some(class_idx) = get_size_class_index(size) {
+            let shard_idx = page.shard_index;
+            let head_atomic = &mut state.heads[class_idx][shard_idx];
+            let all_head_atomic = &mut state.all_heads[class_idx][shard_idx];
+
+            // Link into all_heads
+            *page.all_next.get_mut() = *all_head_atomic.get_mut();
+            *all_head_atomic.get_mut() = page_ptr.as_ptr() as usize;
+
+            // Link into heads (Available)
+            *page.next.get_mut() = *head_atomic.get_mut();
+            *head_atomic.get_mut() = page_ptr.as_ptr() as usize;
+            *page.in_stack.get_mut() = STATE_IN_LIST;
+        }
+    }
+
     /// Manually triggers reclamation of empty pages.
     /// This is useful when mostly using concurrent allocation/deallocation, where pages are not automatically returned to OS.
     pub fn compact(&self, token: &mut GhostToken<'brand>) {
         let state = self.state.borrow_mut(token);
         unsafe {
             let layout = Layout::from_size_align_unchecked(PAGE_SIZE, PAGE_SIZE);
-            for class_heads in &mut state.heads {
-                for head_atomic in class_heads {
+            for class_idx in 0..SLAB_CLASS_COUNT {
+                for shard_idx in 0..SHARD_COUNT {
+                    let head_atomic = &mut state.heads[class_idx][shard_idx];
                     let mut current_ptr_val = *head_atomic.get_mut();
                     let mut prev_ptr_val = 0;
 
@@ -373,12 +402,34 @@ impl<'brand> BrandedSlab<'brand> {
                         let next_val = *page.next.get_mut();
 
                         if *page.allocated_count.get_mut() == 0 {
-                            // Unlink
+                            // Unlink from heads
                             if prev_ptr_val == 0 {
                                 *head_atomic.get_mut() = next_val;
                             } else {
                                 let prev_page = &mut *(prev_ptr_val as *mut Page);
                                 *prev_page.next.get_mut() = next_val;
+                            }
+
+                            // Unlink from all_heads
+                            let all_head_atomic = &mut state.all_heads[class_idx][shard_idx];
+                            let mut curr_all = *all_head_atomic.get_mut();
+                            let mut prev_all = 0;
+                            let target = current_ptr_val;
+
+                            while curr_all != 0 {
+                                if curr_all == target {
+                                    let p = &mut *(curr_all as *mut Page);
+                                    if prev_all == 0 {
+                                        *all_head_atomic.get_mut() = *p.all_next.get_mut();
+                                    } else {
+                                        let prev_p = &mut *(prev_all as *mut Page);
+                                        *prev_p.all_next.get_mut() = *p.all_next.get_mut();
+                                    }
+                                    break;
+                                }
+                                let p = &mut *(curr_all as *mut Page);
+                                prev_all = curr_all;
+                                curr_all = *p.all_next.get_mut();
                             }
 
                             // Free
@@ -407,38 +458,58 @@ impl<'brand> BrandedSlab<'brand> {
         let size = layout.size().max(layout.align()).max(std::mem::size_of::<usize>());
         let state = self.state.borrow_mut(token);
 
-        if let Some(class_idx) = SlabState::get_class_index(size) {
-            // NOTE: Even with exclusive access, we could use RSEQ cache?
-            // But allocate_mut implies we have exclusive access to the token.
-            // RSEQ cache is for concurrent access without token exclusivity (shared token).
-            // However, RSEQ cache is per-CPU.
-            // If we are exclusive, we can just use the head page without atomics (as implemented below).
-
-            let block_size = SlabState::get_block_size(class_idx);
+        if let Some(class_idx) = get_size_class_index(size) {
+            let block_size = get_block_size(class_idx);
             let shard_idx = current_shard_index();
             let head_atomic = &mut state.heads[class_idx][shard_idx];
+            let all_heads_atomic = &mut state.all_heads[class_idx][shard_idx];
 
-            // Try head page
-            let mut page_ptr_val = *head_atomic.get_mut();
-            if page_ptr_val != 0 {
-                unsafe {
-                    let page = &mut *(page_ptr_val as *mut Page);
-                    if let Some(ptr) = page.alloc_mut() {
-                        *page.allocated_count.get_mut() += 1;
-                        return Ok(ptr);
+            // Iterate and drain full pages from the stack head
+            loop {
+                let page_ptr_val = *head_atomic.get_mut();
+                if page_ptr_val != 0 {
+                    unsafe {
+                        let page = &mut *(page_ptr_val as *mut Page);
+                        if let Some(ptr) = page.alloc_local() {
+                            *page.allocated_count.get_mut() += 1;
+
+                            // Check if it became full
+                            if *page.allocated_count.get_mut() == page.capacity {
+                                // Full. Remove from available stack.
+                                let next_val = *page.next.get_mut();
+                                *head_atomic.get_mut() = next_val;
+                                *page.in_stack.get_mut() = STATE_DETACHED;
+                            } else {
+                                *page.in_stack.get_mut() = STATE_IN_LIST;
+                            }
+                            return Ok(ptr);
+                        } else {
+                            // Page was full. Remove and continue.
+                            let next_val = *page.next.get_mut();
+                            *head_atomic.get_mut() = next_val;
+                            *page.in_stack.get_mut() = STATE_DETACHED;
+                        }
                     }
+                } else {
+                    break;
                 }
             }
 
             // Head full or empty, allocate new page
-            // Optimization: We push new page to front
-            if let Some(new_page_ptr) = Page::new(block_size, page_ptr_val, shard_idx) {
+            let current_all_head = *all_heads_atomic.get_mut();
+            if let Some(mut new_page) = Page::new(block_size, current_all_head, shard_idx) {
                 unsafe {
-                    let mut new_page = new_page_ptr;
-                    let ptr = new_page.as_mut().alloc_mut().ok_or(AllocError)?;
-                    *new_page.as_mut().allocated_count.get_mut() += 1;
+                    // Update all_heads
+                    *all_heads_atomic.get_mut() = new_page.as_ptr() as usize;
 
-                    *head_atomic.get_mut() = new_page_ptr.as_ptr() as usize;
+                    let page = new_page.as_mut();
+                    let ptr = page.alloc_local().ok_or(AllocError)?;
+                    *page.allocated_count.get_mut() += 1;
+
+                    // Push to heads (Available)
+                    *page.next.get_mut() = *head_atomic.get_mut();
+                    *head_atomic.get_mut() = new_page.as_ptr() as usize;
+                    *page.in_stack.get_mut() = STATE_IN_LIST;
 
                     Ok(ptr)
                 }
@@ -463,13 +534,22 @@ impl<'brand> BrandedSlab<'brand> {
     ) {
         let size = layout.size().max(layout.align()).max(std::mem::size_of::<usize>());
 
-        if let Some(class_idx) = SlabState::get_class_index(size) {
+        if let Some(class_idx) = get_size_class_index(size) {
             let mut page_ptr = Page::from_ptr(ptr);
             let page = page_ptr.as_mut();
-            page.dealloc_mut(ptr);
+            page.dealloc_local(ptr);
             *page.allocated_count.get_mut() -= 1;
+
             if *page.allocated_count.get_mut() == 0 {
                 self.unlink_and_free(token, page_ptr, page.shard_index, class_idx);
+            } else if *page.allocated_count.get_mut() == page.capacity - 1 {
+                // Transition Full -> Available. Push to heads.
+                let state = self.state.borrow_mut(token);
+                let head_atomic = &mut state.heads[class_idx][page.shard_index];
+
+                *page.next.get_mut() = *head_atomic.get_mut();
+                *head_atomic.get_mut() = page_ptr.as_ptr() as usize;
+                *page.in_stack.get_mut() = STATE_IN_LIST;
             }
         } else {
             dealloc(ptr.as_ptr(), layout);
@@ -484,39 +564,56 @@ impl<'brand> BrandedSlab<'brand> {
         class_idx: usize,
     ) {
         let state = self.state.borrow_mut(token);
-        let head_atomic = &mut state.heads[class_idx][shard_idx];
-
-        let mut current_ptr_val = *head_atomic.get_mut();
         let target_ptr_val = page_ptr.as_ptr() as usize;
 
-        if current_ptr_val == target_ptr_val {
-            // It's the head
-            let page = &mut *(current_ptr_val as *mut Page);
-            *head_atomic.get_mut() = *page.next.get_mut();
+        // Unlink from heads (Available)
+        // If it was empty, it should be in `heads` (Available).
+        {
+            let head_atomic = &mut state.heads[class_idx][shard_idx];
+            let mut current_ptr_val = *head_atomic.get_mut();
 
-            // Free the page
-            let layout = Layout::from_size_align_unchecked(PAGE_SIZE, PAGE_SIZE);
-            dealloc(page_ptr.as_ptr() as *mut u8, layout);
-            return;
-        }
-
-        while current_ptr_val != 0 {
-            let page = &mut *(current_ptr_val as *mut Page);
-            let next_val = *page.next.get_mut();
-
-            if next_val == target_ptr_val {
-                // Found predecessor
-                let target_page = &mut *(target_ptr_val as *mut Page);
-                *page.next.get_mut() = *target_page.next.get_mut();
-
-                // Free the page
-                let layout = Layout::from_size_align_unchecked(PAGE_SIZE, PAGE_SIZE);
-                dealloc(page_ptr.as_ptr() as *mut u8, layout);
-                return;
+            if current_ptr_val == target_ptr_val {
+                 let page = &mut *(current_ptr_val as *mut Page);
+                 *head_atomic.get_mut() = *page.next.get_mut();
+            } else {
+                while current_ptr_val != 0 {
+                    let page = &mut *(current_ptr_val as *mut Page);
+                    let next_val = *page.next.get_mut();
+                    if next_val == target_ptr_val {
+                        let target_page = &mut *(target_ptr_val as *mut Page);
+                        *page.next.get_mut() = *target_page.next.get_mut();
+                        break;
+                    }
+                    current_ptr_val = next_val;
+                }
             }
-
-            current_ptr_val = next_val;
         }
+
+        // Unlink from all_heads (All)
+        {
+            let head_atomic = &mut state.all_heads[class_idx][shard_idx];
+            let mut current_ptr_val = *head_atomic.get_mut();
+
+            if current_ptr_val == target_ptr_val {
+                 let page = &mut *(current_ptr_val as *mut Page);
+                 *head_atomic.get_mut() = *page.all_next.get_mut();
+            } else {
+                while current_ptr_val != 0 {
+                    let page = &mut *(current_ptr_val as *mut Page);
+                    let next_val = *page.all_next.get_mut();
+                    if next_val == target_ptr_val {
+                        let target_page = &mut *(target_ptr_val as *mut Page);
+                        *page.all_next.get_mut() = *target_page.all_next.get_mut();
+                        break;
+                    }
+                    current_ptr_val = next_val;
+                }
+            }
+        }
+
+        // Free the page
+        let layout = Layout::from_size_align_unchecked(PAGE_SIZE, PAGE_SIZE);
+        dealloc(page_ptr.as_ptr() as *mut u8, layout);
     }
 }
 
@@ -531,72 +628,111 @@ impl<'brand> Default for BrandedSlab<'brand> {
 impl<'brand> GhostAlloc<'brand> for BrandedSlab<'brand> {
     fn allocate(
         &self,
-        token: &GhostToken<'brand>,
+        token: &impl GhostBorrow<'brand>,
         layout: Layout,
+    ) -> Result<NonNull<u8>, AllocError> {
+        self.allocate_in(token, layout, None)
+    }
+
+    fn allocate_in(
+        &self,
+        token: &impl GhostBorrow<'brand>,
+        layout: Layout,
+        shard_hint: Option<usize>,
     ) -> Result<NonNull<u8>, AllocError> {
         let size = layout.size().max(layout.align()).max(std::mem::size_of::<usize>());
         let state = self.state.borrow(token);
 
-        if let Some(class_idx) = SlabState::get_class_index(size) {
-             // 0. Try RSEQ per-cpu cache
-             unsafe {
-                 let caches = &state.cpu_caches[class_idx];
-                 let base = caches.as_ptr() as *mut CachePadded<rseq::RseqCache>;
-                 let stride = std::mem::size_of::<CachePadded<rseq::RseqCache>>();
+        if let Some(class_idx) = get_size_class_index(size) {
+            // 0. Try RSEQ per-cpu cache
+            unsafe {
+                let caches = &state.cpu_caches[class_idx];
+                let base = caches.as_ptr() as *mut CachePadded<rseq::RseqCache>;
+                let stride = std::mem::size_of::<CachePadded<rseq::RseqCache>>();
 
-                 if let Some(ptr) = rseq::rseq_pop_safe(base, stride) {
-                     return Ok(ptr);
-                 }
-             }
+                if let Some(ptr) = rseq::rseq_pop_safe(base, stride) {
+                    return Ok(ptr);
+                }
+            }
 
-             let shard_idx = current_shard_index();
-             let head_atomic = &state.heads[class_idx][shard_idx];
+            let shard_idx = if let Some(hint) = shard_hint {
+                hint & SHARD_MASK
+            } else {
+                current_shard_index()
+            };
+            let head_atomic = &state.heads[class_idx][shard_idx];
 
-            // 1. Try to allocate from existing pages
+            let my_id = current_thread_id();
+
+            // 1. Iterate and try to allocate
             let mut page_ptr_val = head_atomic.load(Ordering::Acquire);
+
             while page_ptr_val != 0 {
                 unsafe {
                     let page = &*(page_ptr_val as *const Page);
-                    if let Some(ptr) = page.alloc_atomic() {
-                        page.allocated_count.fetch_add(1, Ordering::Relaxed);
-                        return Ok(ptr);
+
+                    // Check ownership
+                    if page.owner_thread.load(Ordering::Relaxed) == my_id {
+                        // Fast path: I own the page. No one else touches `local_free_head`.
+                        if let Some(ptr) = page.alloc_local() {
+                            let prev_allocated = page.allocated_count.fetch_add(1, Ordering::Relaxed);
+
+                            if prev_allocated + 1 == page.capacity {
+                                // Became Full. Try to Pop if at head.
+                                // We don't need a lock, but we need to update in_stack logic?
+                                // If we remove it, we mark it DETACHED (or effectively so).
+                                // If dealloc sees DETACHED, it will add it back.
+
+                                let current_head = head_atomic.load(Ordering::Relaxed);
+                                if current_head == page_ptr_val {
+                                     let next = page.next.load(Ordering::Relaxed);
+                                     if head_atomic.compare_exchange(
+                                         current_head, next, Ordering::Release, Ordering::Relaxed
+                                     ).is_ok() {
+                                         // Successfully removed.
+                                         page.in_stack.store(STATE_DETACHED, Ordering::Release);
+                                     } else {
+                                         // Failed to remove. Full but in list.
+                                         // We leave it as STATE_IN_LIST (implied).
+                                     }
+                                } else {
+                                     // Not at head. Full but in list.
+                                }
+                            }
+                            return Ok(ptr);
+                        } else {
+                            // Alloc failed (Full).
+                            // Mark as FULL if we can?
+                            // Only if we pop it. But alloc_local failed, so it IS full.
+                            // We should probably skip it next time.
+                            // But we leave it in the list.
+                        }
                     }
+
                     page_ptr_val = page.next.load(Ordering::Acquire);
                 }
             }
 
-            // 2. No space found, allocate new page
-            let block_size = SlabState::get_block_size(class_idx);
+            // 2. Create new page
+            let block_size = get_block_size(class_idx);
+            let all_heads_atomic = &state.all_heads[class_idx][shard_idx];
 
-            loop {
-                let current_head = head_atomic.load(Ordering::Acquire);
-                if let Some(new_page) = Page::new(block_size, current_head, shard_idx) {
-                    let new_page_val = new_page.as_ptr() as usize;
+            if let Some(mut new_page) = Page::new(block_size, 0, shard_idx) {
+                unsafe {
+                    push_all_list(all_heads_atomic, new_page);
 
-                    match head_atomic.compare_exchange(
-                        current_head,
-                        new_page_val,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            unsafe {
-                                let page = new_page.as_ref();
-                                let ptr = page.alloc_atomic().ok_or(AllocError)?;
-                                page.allocated_count.fetch_add(1, Ordering::Relaxed);
-                                return Ok(ptr);
-                            }
-                        }
-                        Err(_) => {
-                            unsafe {
-                                let layout = Layout::from_size_align_unchecked(PAGE_SIZE, PAGE_SIZE);
-                                dealloc(new_page.as_ptr() as *mut u8, layout);
-                            }
-                        }
-                    }
-                } else {
-                    return Err(AllocError);
+                    let page = new_page.as_mut();
+                    let ptr = page.alloc_local().ok_or(AllocError)?;
+                    page.allocated_count.fetch_add(1, Ordering::Relaxed);
+
+                    // Push to available stack
+                    page.in_stack.store(STATE_IN_LIST, Ordering::Relaxed);
+                    push_page(head_atomic, new_page);
+
+                    Ok(ptr)
                 }
+            } else {
+                Err(AllocError)
             }
         } else {
             unsafe {
@@ -608,13 +744,13 @@ impl<'brand> GhostAlloc<'brand> for BrandedSlab<'brand> {
 
     unsafe fn deallocate(
         &self,
-        token: &GhostToken<'brand>,
+        token: &impl GhostBorrow<'brand>,
         ptr: NonNull<u8>,
         layout: Layout,
     ) {
         let size = layout.size().max(layout.align()).max(std::mem::size_of::<usize>());
 
-        if let Some(class_idx) = SlabState::get_class_index(size) {
+        if let Some(class_idx) = get_size_class_index(size) {
             // 0. Try RSEQ per-cpu cache
             let state = self.state.borrow(token);
             let caches = &state.cpu_caches[class_idx];
@@ -628,8 +764,36 @@ impl<'brand> GhostAlloc<'brand> for BrandedSlab<'brand> {
             // Fallback
             let page_ptr = Page::from_ptr(ptr);
             let page = page_ptr.as_ref();
-            page.dealloc_atomic(ptr);
-            page.allocated_count.fetch_sub(1, Ordering::Relaxed);
+            page.dealloc_remote(ptr);
+            let prev = page.allocated_count.fetch_sub(1, Ordering::Relaxed);
+
+            // If transitioned from Full (capacity) to Available (capacity - 1)
+            if prev == page.capacity {
+                loop {
+                    let current_status = page.in_stack.load(Ordering::Acquire);
+                    match current_status {
+                        STATE_DETACHED => {
+                            if page.in_stack.compare_exchange(
+                                STATE_DETACHED,
+                                STATE_IN_LIST,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ).is_ok() {
+                                let state = self.state.borrow(token);
+                                let head_atomic = &state.heads[class_idx][page.shard_index];
+                                push_page(head_atomic, page_ptr);
+                                break;
+                            }
+                        },
+                        // We removed STATE_FULL usage in allocate_in, but if we add it back or if logic implies it.
+                        // STATE_IN_LIST means it's in the list, so we don't need to push.
+                        // STATE_LOCKED is not used in new allocate_in.
+                        _ => {
+                            break;
+                        }
+                    }
+                }
+            }
         } else {
             dealloc(ptr.as_ptr(), layout);
         }
@@ -765,4 +929,16 @@ mod tests {
             unsafe { slab.deallocate_mut(token, ptr, layout); }
         });
     }
+}
+
+/// Initializes a raw memory region as a slab page.
+///
+/// # Safety
+/// `ptr` must be valid for PAGE_SIZE and aligned.
+pub unsafe fn init_slab_page(
+    ptr: NonNull<u8>,
+    block_size: usize,
+    shard_index: usize
+) -> bool {
+    Page::init_from_ptr(ptr.as_ptr(), block_size, 0, shard_index).is_some()
 }

@@ -11,14 +11,24 @@
 //! requires `&mut GhostToken<'brand>`, and Rust guarantees you cannot have two
 //! live mutable borrows of the same token simultaneously.
 
-use core::marker::PhantomData;
-
+/// Global singleton tokens for static lifetime branding.
+pub mod global;
+/// Hierarchical tokens allowing splitting and restricted views.
+pub mod hierarchy;
+/// Invariant lifetime definitions for branding.
 pub mod invariant;
+/// Macros for convenient token generation.
 pub mod macros;
+/// Shared tokens for reference-counted access.
 pub mod shared;
+/// Traits defining token capabilities (GhostBorrow/GhostBorrowMut).
+pub mod traits;
 
+pub use global::{static_token, with_static_token, with_static_token_mut, StaticBrand};
+pub use hierarchy::{HierarchicalGhostToken, ImmutableChild};
 pub use invariant::InvariantLifetime;
 pub use shared::SharedGhostToken;
+pub use traits::{GhostBorrow, GhostBorrowMut};
 
 /// A zero-sized token that controls access to GhostCells
 ///
@@ -56,6 +66,17 @@ impl<'brand> GhostToken<'brand> {
     // NOTE: we intentionally keep the public surface small. If you need a
     // `&mut GhostToken<'brand>` for iterator pipelines, just take a mutable
     // borrow of the token inside the `new` closure.
+
+    /// Creates a GhostToken from a raw invariant lifetime.
+    ///
+    /// # Safety
+    ///
+    /// This is an internal API. The caller must ensure that the lifetime `'brand`
+    /// is used correctly to enforce linearity and uniqueness where required.
+    #[inline(always)]
+    pub(crate) const fn from_invariant(invariant: InvariantLifetime<'brand>) -> Self {
+        GhostToken(invariant)
+    }
 }
 
 impl<'brand> GhostToken<'brand> {

@@ -6,7 +6,7 @@
 
 use crate::collections::hash::external_map::BrandedExternalHashMap;
 use crate::collections::other::BrandedDoublyLinkedList;
-use crate::GhostToken;
+use crate::token::traits::{GhostBorrow, GhostBorrowMut};
 use core::fmt;
 use core::hash::Hash;
 
@@ -46,15 +46,18 @@ where
         assert!(capacity > 0, "capacity must be non-zero");
         Self {
             map: BrandedExternalHashMap::with_capacity(capacity),
-            list: BrandedDoublyLinkedList::new(),
+            list: BrandedDoublyLinkedList::<(K, V)>::new(),
             capacity,
         }
     }
 
     /// Gets a reference to the value associated with `key`.
-    pub fn get<'a>(&'a mut self, token: &'a mut GhostToken<'brand>, key: &K) -> Option<&'a V> {
+    pub fn get<'a, Token>(&'a mut self, token: &'a mut Token, key: &K) -> Option<&'a V>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         let index = self.map.get(key, |idx| {
-            self.list.get(token, idx).map(|(k, _)| k)
+            self.list.get(token, idx).map(|(k, _): &(_, _)| k)
         })?;
 
         self.list.move_to_front(token, index);
@@ -64,13 +67,16 @@ where
     }
 
     /// A version of `get` that allows mutating the value.
-    pub fn get_mut<'a>(
+    pub fn get_mut<'a, Token>(
         &'a mut self,
-        token: &'a mut GhostToken<'brand>,
+        token: &'a mut Token,
         key: &K,
-    ) -> Option<&'a mut V> {
+    ) -> Option<&'a mut V>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         let index = self.map.get(key, |idx| {
-            self.list.get(token, idx).map(|(k, _)| k)
+            self.list.get(token, idx).map(|(k, _): &(_, _)| k)
         })?;
 
         self.list.move_to_front(token, index);
@@ -79,18 +85,24 @@ where
     }
 
     /// Returns a reference to the value without updating the LRU order.
-    pub fn peek<'a>(&'a self, token: &'a GhostToken<'brand>, key: &K) -> Option<&'a V> {
+    pub fn peek<'a, Token>(&'a self, token: &'a Token, key: &K) -> Option<&'a V>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         let index = self.map.get(key, |idx| {
-            self.list.get(token, idx).map(|(k, _)| k)
+            self.list.get(token, idx).map(|(k, _): &(_, _)| k)
         })?;
         let (_, v) = self.list.get(token, index).unwrap();
         Some(v)
     }
 
     /// Puts a key-value pair into the cache.
-    pub fn put(&mut self, token: &mut GhostToken<'brand>, key: K, value: V) -> Option<V> {
+    pub fn put<Token>(&mut self, token: &mut Token, key: K, value: V) -> Option<V>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         let index_opt = self.map.get(&key, |idx| {
-            self.list.get(token, idx).map(|(k, _)| k)
+            self.list.get(token, idx).map(|(k, _): &(_, _)| k)
         });
 
         if let Some(index) = index_opt {
@@ -105,14 +117,14 @@ where
                 // Evict LRU
                 if let Some((k, _)) = self.list.back(token) {
                     self.map.remove(k, |idx| {
-                        self.list.get(token, idx).map(|(k, _)| k)
+                        self.list.get(token, idx).map(|(k, _): &(_, _)| k)
                     });
                 }
                 self.list.pop_back(token);
             }
             let index = self.list.push_front(token, (key.clone(), value));
             self.map.insert(&key, index, |idx| {
-                self.list.get(token, idx).map(|(k, _)| k)
+                self.list.get(token, idx).map(|(k, _): &(_, _)| k)
             });
             None
         }
