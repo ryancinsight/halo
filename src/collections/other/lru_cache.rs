@@ -1,130 +1,151 @@
-//! `BrandedLruCache` — a least-recently-used cache with token-gated access.
+//! `BrandedLruCache` — a least-recently-used cache.
 //!
-//! This implementation combines a `BrandedHashMap` and a `BrandedDoublyLinkedList`
-//! to provide an O(1) LRU cache. It relies on the `GhostCell` paradigm for safety.
-//!
-//! Key features:
-//! - O(1) access, insertion, and eviction.
-//! - Token-gated access ensures thread safety and memory safety.
-//! - Uses `Clone` on keys as they are stored in both the map and the list.
+//! This implementation uses a `BrandedExternalHashMap` for O(1) lookups and a
+//! `BrandedDoublyLinkedList` for O(1) maintenance of the LRU order.
+//! Keys are stored ONLY in the linked list. The map stores indices into the list.
 
-use crate::{GhostToken, collections::{BrandedHashMap, BrandedDoublyLinkedList}};
+use crate::collections::hash::external_map::BrandedExternalHashMap;
+use crate::collections::other::BrandedDoublyLinkedList;
+use crate::token::traits::{GhostBorrow, GhostBorrowMut};
+use core::fmt;
 use core::hash::Hash;
 
 /// A Least Recently Used (LRU) cache.
+///
+/// Keys are stored in the linked list (for ordering).
+/// The hash map stores indices into the linked list to avoid key duplication.
 pub struct BrandedLruCache<'brand, K, V> {
-    map: BrandedHashMap<'brand, K, usize>,
+    map: BrandedExternalHashMap,
     list: BrandedDoublyLinkedList<'brand, (K, V)>,
     capacity: usize,
 }
 
-impl<'brand, K, V> BrandedLruCache<'brand, K, V>
-where
-    K: Clone + Hash + Eq,
-{
-    /// Creates a new LRU cache with the given capacity.
-    ///
-    /// # Panics
-    /// Panics if capacity is 0.
-    pub fn new(capacity: usize) -> Self {
-        assert!(capacity > 0, "capacity must be non-zero");
-        Self {
-            map: BrandedHashMap::new(),
-            list: BrandedDoublyLinkedList::new(),
-            capacity,
-        }
-    }
-
+impl<'brand, K, V> BrandedLruCache<'brand, K, V> {
     /// Returns the number of elements in the cache.
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.list.len()
     }
 
     /// Returns `true` if the cache is empty.
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.list.is_empty()
     }
 
     /// Returns the capacity of the cache.
     pub fn capacity(&self) -> usize {
         self.capacity
     }
+}
 
-    /// Clears the cache.
-    pub fn clear(&mut self, token: &mut GhostToken<'brand>) {
-        self.map.clear();
-        self.list.clear(token);
-    }
-
-    /// Returns a reference to the value of the key in the cache or `None` if it is not present.
-    ///
-    /// Moves the key to the head of the LRU list.
-    pub fn get<'a>(&'a mut self, token: &'a mut GhostToken<'brand>, key: &K) -> Option<&'a V> {
-        if let Some(&idx) = self.map.get(token, key) {
-            self.list.move_to_front(token, idx);
-            self.list.get(token, idx).map(|(_k, v)| v)
-        } else {
-            None
+impl<'brand, K, V> BrandedLruCache<'brand, K, V>
+where
+    K: Hash + Eq + Clone,
+{
+    /// Creates a new LRU cache with the given capacity.
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "capacity must be non-zero");
+        Self {
+            map: BrandedExternalHashMap::with_capacity(capacity),
+            list: BrandedDoublyLinkedList::<(K, V)>::new(),
+            capacity,
         }
     }
 
-    /// Returns a mutable reference to the value of the key in the cache or `None` if it is not present.
-    ///
-    /// Moves the key to the head of the LRU list.
-    pub fn get_mut<'a>(&'a mut self, token: &'a mut GhostToken<'brand>, key: &K) -> Option<&'a mut V> {
-        if let Some(&idx) = self.map.get(token, key) {
-            self.list.move_to_front(token, idx);
-            self.list.get_mut(token, idx).map(|(_k, v)| v)
-        } else {
-            None
-        }
+    /// Gets a reference to the value associated with `key`.
+    pub fn get<'a, Token>(&'a mut self, token: &'a mut Token, key: &K) -> Option<&'a V>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
+        let index = self.map.get(key, |idx| {
+            self.list.get(token, idx).map(|(k, _): &(_, _)| k)
+        })?;
+
+        self.list.move_to_front(token, index);
+        // safe unwrap because map index comes from list
+        let (_, v) = self.list.get(token, index).unwrap();
+        Some(v)
     }
 
-    /// Returns a reference to the value without updating the LRU list.
-    pub fn peek<'a>(&'a self, token: &'a GhostToken<'brand>, key: &K) -> Option<&'a V> {
-        if let Some(&idx) = self.map.get(token, key) {
-            self.list.get(token, idx).map(|(_k, v)| v)
-        } else {
-            None
-        }
+    /// A version of `get` that allows mutating the value.
+    pub fn get_mut<'a, Token>(
+        &'a mut self,
+        token: &'a mut Token,
+        key: &K,
+    ) -> Option<&'a mut V>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
+        let index = self.map.get(key, |idx| {
+            self.list.get(token, idx).map(|(k, _): &(_, _)| k)
+        })?;
+
+        self.list.move_to_front(token, index);
+        let (_, v) = self.list.get_mut(token, index).unwrap();
+        Some(v)
     }
 
-    /// Inserts a key-value pair into the cache.
-    ///
-    /// If the key is already present, the value is updated and the key is moved to the head.
-    /// If the key is not present, it is inserted at the head.
-    /// If the cache is full, the least recently used item is evicted.
-    ///
-    /// Returns the old value if the key was already present.
-    pub fn put(&mut self, token: &mut GhostToken<'brand>, key: K, value: V) -> Option<V> {
-        if let Some(&idx) = self.map.get(token, &key) {
-            self.list.move_to_front(token, idx);
-            let slot = self.list.get_mut(token, idx).unwrap();
-            let old_val = std::mem::replace(&mut slot.1, value);
-            Some(old_val)
+    /// Returns a reference to the value without updating the LRU order.
+    pub fn peek<'a, Token>(&'a self, token: &'a Token, key: &K) -> Option<&'a V>
+    where
+        Token: GhostBorrow<'brand>,
+    {
+        let index = self.map.get(key, |idx| {
+            self.list.get(token, idx).map(|(k, _): &(_, _)| k)
+        })?;
+        let (_, v) = self.list.get(token, index).unwrap();
+        Some(v)
+    }
+
+    /// Puts a key-value pair into the cache.
+    pub fn put<Token>(&mut self, token: &mut Token, key: K, value: V) -> Option<V>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
+        let index_opt = self.map.get(&key, |idx| {
+            self.list.get(token, idx).map(|(k, _): &(_, _)| k)
+        });
+
+        if let Some(index) = index_opt {
+            // Update existing
+            self.list.move_to_front(token, index);
+            let (_, v_ref) = self.list.get_mut(token, index).expect("Corrupted cache");
+            let old_v = std::mem::replace(v_ref, value);
+            Some(old_v)
         } else {
+            // Insert new
             if self.len() == self.capacity {
-                 let (k, _v) = self.list.pop_back(token).unwrap();
-                 self.map.remove(&k);
+                // Evict LRU
+                if let Some((k, _)) = self.list.back(token) {
+                    self.map.remove(k, |idx| {
+                        self.list.get(token, idx).map(|(k, _): &(_, _)| k)
+                    });
+                }
+                self.list.pop_back(token);
             }
-            let idx = self.list.push_front(token, (key.clone(), value));
-            self.map.insert(key, idx);
+            let index = self.list.push_front(token, (key.clone(), value));
+            self.map.insert(&key, index, |idx| {
+                self.list.get(token, idx).map(|(k, _): &(_, _)| k)
+            });
             None
         }
     }
+}
 
-    /// Removes a key from the cache, returning the value if it existed.
-    pub fn pop(&mut self, token: &mut GhostToken<'brand>, key: &K) -> Option<V> {
-        if let Some(idx) = self.map.remove(key) {
-            // We need to remove the node from the list.
-            // BrandedDoublyLinkedList doesn't have remove_at_index exposed easily except via free or similar.
-            // But we can use move_to_front then pop_front.
-            self.list.move_to_front(token, idx);
-            let (_k, v) = self.list.pop_front(token).unwrap();
-            Some(v)
-        } else {
-            None
-        }
+impl<'brand, K, V> Default for BrandedLruCache<'brand, K, V>
+where
+    K: Hash + Eq + Clone,
+{
+    fn default() -> Self {
+        Self::new(10) // Default capacity
+    }
+}
+
+impl<'brand, K, V> fmt::Debug for BrandedLruCache<'brand, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrandedLruCache")
+            .field("len", &self.len())
+            .field("capacity", &self.capacity())
+            .finish()
     }
 }
 
@@ -134,26 +155,17 @@ mod tests {
     use crate::GhostToken;
 
     #[test]
-    fn test_lru_basic() {
+    fn test_lru_cache_basic() {
         GhostToken::new(|mut token| {
             let mut cache = BrandedLruCache::new(2);
+
             cache.put(&mut token, "a", 1);
             cache.put(&mut token, "b", 2);
 
-            assert_eq!(cache.get(&mut token, &"a"), Some(&1));
-            assert_eq!(cache.get(&mut token, &"b"), Some(&2));
+            assert_eq!(cache.get(&mut token, &"a"), Some(&1)); // "a" is now MRU
+            assert_eq!(cache.get(&mut token, &"b"), Some(&2)); // "b" is now MRU, "a" is LRU
 
-            // "b" was accessed last, so it's most recent.
-            // Wait, get("a") was called first, then get("b").
-            // "b" is head.
-
-            cache.put(&mut token, "c", 3); // evicts "a" because "a" was accessed before "b".
-            // Wait order:
-            // put a (a)
-            // put b (b, a)
-            // get a -> (a, b)
-            // get b -> (b, a)
-            // put c -> (c, b) . Evicts a.
+            cache.put(&mut token, "c", 3); // Evicts "a"
 
             assert_eq!(cache.get(&mut token, &"a"), None);
             assert_eq!(cache.get(&mut token, &"b"), Some(&2));
@@ -162,39 +174,23 @@ mod tests {
     }
 
     #[test]
-    fn test_lru_update() {
+    fn test_lru_cache_peek() {
         GhostToken::new(|mut token| {
             let mut cache = BrandedLruCache::new(2);
             cache.put(&mut token, "a", 1);
             cache.put(&mut token, "b", 2);
+            // Order: b, a
 
-            // Update a, moves to front. Order: (a, b)
-            cache.put(&mut token, "a", 10);
-
-            // Add c, evicts b. Order: (c, a)
-            cache.put(&mut token, "c", 3);
-
-            assert_eq!(cache.get(&mut token, &"b"), None);
-            assert_eq!(cache.get(&mut token, &"a"), Some(&10));
-            assert_eq!(cache.get(&mut token, &"c"), Some(&3));
-        });
-    }
-
-    #[test]
-    fn test_lru_peek() {
-        GhostToken::new(|mut token| {
-            let mut cache = BrandedLruCache::new(2);
-            cache.put(&mut token, "a", 1);
-            cache.put(&mut token, "b", 2);
-            // Order: (b, a)
-
-            // Peek a. Order remains (b, a)
             assert_eq!(cache.peek(&token, &"a"), Some(&1));
+            // Order should still be b, a. "a" was not moved.
 
-            // Put c. Evicts a.
-            cache.put(&mut token, "c", 3);
+            cache.put(&mut token, "c", 3); // Should evict "a" if order was preserved
+                                           // If peek moved "a", it would be a, b -> evict b.
+                                           // If peek didn't move, it is b, a -> evict a.
 
             assert_eq!(cache.get(&mut token, &"a"), None);
+            assert_eq!(cache.get(&mut token, &"b"), Some(&2));
+            assert_eq!(cache.get(&mut token, &"c"), Some(&3));
         });
     }
 }

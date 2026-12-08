@@ -1,5 +1,8 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use halo::collections::{BrandedChunkedVec, BrandedVec, BrandedVecDeque, BrandedHashMap, BrandedHashSet, BrandedArena};
+use halo::collections::{
+    BrandedArena, BrandedBTreeMap, BrandedChunkedVec, BrandedCowStrings, BrandedHashMap,
+    BrandedHashSet, BrandedString, BrandedVec, BrandedVecDeque,
+};
 use halo::GhostToken;
 
 fn bench_branded_chunked_vec_32(c: &mut Criterion) {
@@ -246,7 +249,8 @@ fn bench_comprehensive_stdlib_comparison(c: &mut Criterion) {
     group.bench_function("stdlib_vec_random_access", |b| {
         b.iter(|| {
             let mut sum = 0;
-            for i in (0..10000).step_by(37) { // Pseudo-random access pattern
+            for i in (0..10000).step_by(37) {
+                // Pseudo-random access pattern
                 sum += std_vec[i];
             }
             black_box(sum);
@@ -437,12 +441,14 @@ fn bench_branded_hash_set_operations(c: &mut Criterion) {
 fn bench_branded_arena_operations(c: &mut Criterion) {
     c.bench_function("branded_arena_allocation", |b| {
         b.iter(|| {
-            let mut arena: BrandedArena<'_, usize, 1024> = BrandedArena::new();
-            let mut keys = Vec::new();
-            for i in 0..1000 {
-                keys.push(arena.alloc(i));
-            }
-            black_box(keys.len());
+            GhostToken::new(|mut token| {
+                let mut arena: BrandedArena<'_, usize, 1024> = BrandedArena::new();
+                let mut keys = Vec::new();
+                for i in 0..1000 {
+                    keys.push(arena.alloc(&mut token, i));
+                }
+                black_box(keys.len());
+            });
         });
     });
 
@@ -451,7 +457,7 @@ fn bench_branded_arena_operations(c: &mut Criterion) {
             let mut arena: BrandedArena<'_, usize, 1024> = BrandedArena::new();
             let mut keys = Vec::new();
             for i in 0..1000 {
-                keys.push(arena.alloc(i));
+                keys.push(arena.alloc(&mut token, i));
             }
             b.iter(|| {
                 for &key in &keys {
@@ -459,6 +465,119 @@ fn bench_branded_arena_operations(c: &mut Criterion) {
                     *arena.get_key_mut(&mut token, key) += 1;
                 }
             });
+        });
+    });
+}
+
+fn bench_branded_btree_map_operations(c: &mut Criterion) {
+    let mut group = c.benchmark_group("branded_btree_map_operations");
+
+    group.bench_function("branded_btree_map_insert_1000", |b| {
+        GhostToken::new(|token| {
+            b.iter(|| {
+                let mut map = BrandedBTreeMap::new();
+                for i in 0..1000 {
+                    map.insert(i, i * 10);
+                }
+                black_box(&map);
+            });
+        });
+    });
+
+    group.bench_function("std_btree_map_insert_1000", |b| {
+        b.iter(|| {
+            let mut map = std::collections::BTreeMap::new();
+            for i in 0..1000 {
+                map.insert(i, i * 10);
+            }
+            black_box(&map);
+        });
+    });
+
+    group.bench_function("branded_btree_map_get_1000", |b| {
+        GhostToken::new(|token| {
+            let mut map = BrandedBTreeMap::new();
+            for i in 0..1000 {
+                map.insert(i, i * 10);
+            }
+            b.iter(|| {
+                for i in 0..1000 {
+                    black_box(map.get(&token, &i));
+                }
+            });
+        });
+    });
+
+    group.bench_function("std_btree_map_get_1000", |b| {
+        let mut map = std::collections::BTreeMap::new();
+        for i in 0..1000 {
+            map.insert(i, i * 10);
+        }
+        b.iter(|| {
+            for i in 0..1000 {
+                black_box(map.get(&i));
+            }
+        });
+    });
+
+    group.finish();
+}
+
+fn bench_branded_hash_map_vs_std(c: &mut Criterion) {
+    let mut group = c.benchmark_group("hash_map_comparison");
+
+    group.bench_function("branded_hash_map_insert_1000", |b| {
+        GhostToken::new(|token| {
+            b.iter(|| {
+                let mut map = BrandedHashMap::new();
+                for i in 0..1000 {
+                    map.insert(i, i);
+                }
+                black_box(&map);
+            });
+        });
+    });
+
+    group.bench_function("std_hash_map_insert_1000", |b| {
+        b.iter(|| {
+            let mut map = std::collections::HashMap::new();
+            for i in 0..1000 {
+                map.insert(i, i);
+            }
+            black_box(&map);
+        });
+    });
+
+    group.finish();
+}
+
+fn bench_branded_cow_strings_operations(c: &mut Criterion) {
+    c.bench_function("branded_cow_strings_insert_lookup", |b| {
+        GhostToken::new(|token| {
+            b.iter(|| {
+                let mut strings = BrandedCowStrings::new();
+                for i in 0..500 {
+                    let s = format!("string_{}", i);
+                    strings.insert_owned(&token, s);
+                }
+                for i in 0..500 {
+                    let s = format!("string_{}", i);
+                    black_box(strings.get_by_value(&token, &s));
+                }
+            });
+        });
+    });
+}
+
+fn bench_branded_string_operations(c: &mut Criterion) {
+    c.bench_function("branded_string_push", |b| {
+        // No token needed for structural operations
+        b.iter(|| {
+            let mut s = BrandedString::new();
+            for _ in 0..100 {
+                s.push_str("hello");
+            }
+            black_box(s.len());
         });
     });
 }
@@ -477,6 +596,10 @@ criterion_group!(
     bench_comprehensive_stdlib_comparison,
     bench_edge_case_performance,
     bench_branded_hash_set_operations,
-    bench_branded_arena_operations
+    bench_branded_arena_operations,
+    bench_branded_btree_map_operations,
+    bench_branded_hash_map_vs_std,
+    bench_branded_cow_strings_operations,
+    bench_branded_string_operations
 );
 criterion_main!(benches);

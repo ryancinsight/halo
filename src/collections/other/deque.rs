@@ -16,14 +16,72 @@
 //! - Bulk operations: O(n) with optimal cache behavior
 //! - Memory: Fixed-size ring buffer with zero dynamic allocation
 
+use crate::collections::ZeroCopyOps;
+use crate::token::traits::{GhostBorrow, GhostBorrowMut};
+use crate::GhostCell;
 use core::mem::MaybeUninit;
-use crate::{GhostCell, GhostToken};
+
+/// Zero-cost iterator for BrandedDeque.
+struct BrandedDequeIter<'a, 'brand, T, const CAPACITY: usize, Token>
+where
+    Token: GhostBorrow<'brand>,
+{
+    deque: &'a BrandedDeque<'brand, T, CAPACITY>,
+    range: core::ops::Range<usize>,
+    token: &'a Token,
+}
+
+impl<'a, 'brand, T, const CAPACITY: usize, Token> Iterator
+    for BrandedDequeIter<'a, 'brand, T, CAPACITY, Token>
+where
+    Token: GhostBorrow<'brand>,
+{
+    type Item = &'a T;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        let i = self.range.next()?;
+        self.deque.get(self.token, i)
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.range.size_hint()
+    }
+}
+
+impl<'a, 'brand, T, const CAPACITY: usize, Token> DoubleEndedIterator
+    for BrandedDequeIter<'a, 'brand, T, CAPACITY, Token>
+where
+    Token: GhostBorrow<'brand>,
+{
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let i = self.range.next_back()?;
+        self.deque.get(self.token, i)
+    }
+}
+
+impl<'a, 'brand, T, const CAPACITY: usize, Token> std::iter::FusedIterator
+    for BrandedDequeIter<'a, 'brand, T, CAPACITY, Token>
+where
+    Token: GhostBorrow<'brand>,
+{
+}
+
+impl<'a, 'brand, T, const CAPACITY: usize, Token> ExactSizeIterator
+    for BrandedDequeIter<'a, 'brand, T, CAPACITY, Token>
+where
+    Token: GhostBorrow<'brand>,
+{
+}
 
 /// A ring buffer implementation optimized for token-gated access patterns.
 #[repr(C)]
 pub struct BrandedDeque<'brand, T, const CAPACITY: usize> {
-    /// The ring buffer storage - contiguous array for cache efficiency
-    buffer: [GhostCell<'brand, T>; CAPACITY],
+    /// The ring buffer storage - contiguous array for cache efficiency.
+    /// Uses MaybeUninit to allow for empty slots without initializing them.
+    buffer: [MaybeUninit<GhostCell<'brand, T>>; CAPACITY],
     /// Head index (next element to pop from front)
     head: usize,
     /// Tail index (next position to push to back)
@@ -35,14 +93,16 @@ pub struct BrandedDeque<'brand, T, const CAPACITY: usize> {
 impl<'brand, T, const CAPACITY: usize> BrandedDeque<'brand, T, CAPACITY> {
     /// Creates an empty deque.
     pub const fn new() -> Self {
-        // SAFETY: GhostCell<T> can be zero-initialized
-        unsafe {
-            Self {
-                buffer: MaybeUninit::uninit().assume_init(),
-                head: 0,
-                tail: 0,
-                len: 0,
-            }
+        // SAFETY: An array of MaybeUninit is safe to create uninitialized
+        // because MaybeUninit itself doesn't require initialization.
+        let buffer = unsafe {
+            MaybeUninit::<[MaybeUninit<GhostCell<'brand, T>>; CAPACITY]>::uninit().assume_init()
+        };
+        Self {
+            buffer,
+            head: 0,
+            tail: 0,
+            len: 0,
         }
     }
 
@@ -81,7 +141,8 @@ impl<'brand, T, const CAPACITY: usize> BrandedDeque<'brand, T, CAPACITY> {
 
         // SAFETY: We checked that len < CAPACITY, so tail is a valid index
         unsafe {
-            *self.buffer.get_unchecked_mut(self.tail) = GhostCell::new(value);
+            let ptr = self.buffer.get_unchecked_mut(self.tail).as_mut_ptr();
+            ptr.write(GhostCell::new(value));
         }
 
         self.tail = (self.tail + 1) % CAPACITY;
@@ -98,11 +159,16 @@ impl<'brand, T, const CAPACITY: usize> BrandedDeque<'brand, T, CAPACITY> {
             return None;
         }
 
-        let new_head = if self.head == 0 { CAPACITY - 1 } else { self.head - 1 };
+        let new_head = if self.head == 0 {
+            CAPACITY - 1
+        } else {
+            self.head - 1
+        };
 
         // SAFETY: We checked that len < CAPACITY, so new_head is valid
         unsafe {
-            *self.buffer.get_unchecked_mut(new_head) = GhostCell::new(value);
+            let ptr = self.buffer.get_unchecked_mut(new_head).as_mut_ptr();
+            ptr.write(GhostCell::new(value));
         }
 
         self.head = new_head;
@@ -117,14 +183,20 @@ impl<'brand, T, const CAPACITY: usize> BrandedDeque<'brand, T, CAPACITY> {
             return None;
         }
 
-        let tail_idx = if self.tail == 0 { CAPACITY - 1 } else { self.tail - 1 };
+        let tail_idx = if self.tail == 0 {
+            CAPACITY - 1
+        } else {
+            self.tail - 1
+        };
         self.tail = tail_idx;
         self.len -= 1;
 
-        // SAFETY: We maintained invariants that element exists at this position
+        // SAFETY: We maintained invariants that element exists at this position.
+        // We are reading it out, effectively moving ownership.
+        // The slot becomes logically uninitialized.
         unsafe {
-            let cell = self.buffer.get_unchecked(tail_idx);
-            Some(core::ptr::read(cell))
+            let ptr = self.buffer.get_unchecked(tail_idx).as_ptr();
+            Some(core::ptr::read(ptr))
         }
     }
 
@@ -139,57 +211,98 @@ impl<'brand, T, const CAPACITY: usize> BrandedDeque<'brand, T, CAPACITY> {
         self.head = (self.head + 1) % CAPACITY;
         self.len -= 1;
 
-        // SAFETY: We maintained invariants that element exists at this position
+        // SAFETY: We maintained invariants that element exists at this position.
         unsafe {
-            let cell = self.buffer.get_unchecked(head_idx);
-            Some(core::ptr::read(cell))
+            let ptr = self.buffer.get_unchecked(head_idx).as_ptr();
+            Some(core::ptr::read(ptr))
         }
     }
 
     /// Returns a token-gated reference to the front element.
     #[inline]
-    pub fn front<'a>(&'a self, token: &'a GhostToken<'brand>) -> Option<&'a T> {
+    pub fn front<'a, Token>(&'a self, token: &'a Token) -> Option<&'a T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if self.is_empty() {
             return None;
         }
         unsafe {
-            Some(self.buffer.get_unchecked(self.head).borrow(token))
+            let cell = self.buffer.get_unchecked(self.head).assume_init_ref();
+            Some(cell.borrow(token))
         }
     }
 
     /// Returns a token-gated reference to the back element.
     #[inline]
-    pub fn back<'a>(&'a self, token: &'a GhostToken<'brand>) -> Option<&'a T> {
+    pub fn back<'a, Token>(&'a self, token: &'a Token) -> Option<&'a T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if self.is_empty() {
             return None;
         }
-        let back_idx = if self.tail == 0 { CAPACITY - 1 } else { self.tail - 1 };
+        let back_idx = if self.tail == 0 {
+            CAPACITY - 1
+        } else {
+            self.tail - 1
+        };
         unsafe {
-            Some(self.buffer.get_unchecked(back_idx).borrow(token))
+            let cell = self.buffer.get_unchecked(back_idx).assume_init_ref();
+            Some(cell.borrow(token))
         }
     }
 
     /// Returns a token-gated reference to the element at the given index.
     #[inline]
-    pub fn get<'a>(&'a self, token: &'a GhostToken<'brand>, index: usize) -> Option<&'a T> {
+    pub fn get<'a, Token>(&'a self, token: &'a Token, index: usize) -> Option<&'a T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if index >= self.len {
             return None;
         }
         let actual_idx = (self.head + index) % CAPACITY;
         unsafe {
-            Some(self.buffer.get_unchecked(actual_idx).borrow(token))
+            let cell = self.buffer.get_unchecked(actual_idx).assume_init_ref();
+            Some(cell.borrow(token))
         }
     }
 
     /// Returns a token-gated mutable reference to the element at the given index.
     #[inline]
-    pub fn get_mut<'a>(&'a self, token: &'a mut GhostToken<'brand>, index: usize) -> Option<&'a mut T> {
+    pub fn get_mut<'a, Token>(
+        &'a self,
+        token: &'a mut Token,
+        index: usize,
+    ) -> Option<&'a mut T>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         if index >= self.len {
             return None;
         }
         let actual_idx = (self.head + index) % CAPACITY;
         unsafe {
-            Some(self.buffer.get_unchecked(actual_idx).borrow_mut(token))
+            // Note: we need mutable reference to initialized cell
+            let ptr = self.buffer.get_unchecked(actual_idx).as_ptr() as *mut GhostCell<'brand, T>;
+            Some((*ptr).borrow_mut(token))
+        }
+    }
+
+    /// Iterates over the elements.
+    #[inline]
+    pub fn iter<'a, Token>(
+        &'a self,
+        token: &'a Token,
+    ) -> impl Iterator<Item = &'a T> + ExactSizeIterator + 'a + use<'a, 'brand, T, CAPACITY, Token>
+    where
+        Token: GhostBorrow<'brand>,
+    {
+        BrandedDequeIter {
+            deque: self,
+            range: 0..self.len,
+            token,
         }
     }
 
@@ -198,30 +311,33 @@ impl<'brand, T, const CAPACITY: usize> BrandedDeque<'brand, T, CAPACITY> {
     /// This provides maximum efficiency for bulk operations by avoiding
     /// individual bounds checks and function call overhead.
     #[inline]
-    pub fn for_each<F>(&self, token: &GhostToken<'brand>, mut f: F)
+    pub fn for_each<F, Token>(&self, token: &Token, mut f: F)
     where
         F: FnMut(&T),
+        Token: GhostBorrow<'brand>,
     {
         for i in 0..self.len {
             let actual_idx = (self.head + i) % CAPACITY;
             unsafe {
-                let elem = self.buffer.get_unchecked(actual_idx).borrow(token);
-                f(elem);
+                let cell = self.buffer.get_unchecked(actual_idx).assume_init_ref();
+                f(cell.borrow(token));
             }
         }
     }
 
     /// Applies a mutable function to all elements in the deque.
     #[inline]
-    pub fn for_each_mut<F>(&self, token: &mut GhostToken<'brand>, mut f: F)
+    pub fn for_each_mut<F, Token>(&self, token: &mut Token, mut f: F)
     where
         F: FnMut(&mut T),
+        Token: GhostBorrowMut<'brand>,
     {
         for i in 0..self.len {
             let actual_idx = (self.head + i) % CAPACITY;
             unsafe {
-                let elem = self.buffer.get_unchecked(actual_idx).borrow_mut(token);
-                f(elem);
+                let ptr =
+                    self.buffer.get_unchecked(actual_idx).as_ptr() as *mut GhostCell<'brand, T>;
+                f((*ptr).borrow_mut(token));
             }
         }
     }
@@ -248,6 +364,37 @@ impl<'brand, T, const CAPACITY: usize> Default for BrandedDeque<'brand, T, CAPAC
 impl<'brand, T, const CAPACITY: usize> Drop for BrandedDeque<'brand, T, CAPACITY> {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+impl<'brand, T, const CAPACITY: usize> ZeroCopyOps<'brand, T>
+    for BrandedDeque<'brand, T, CAPACITY>
+{
+    #[inline(always)]
+    fn find_ref<'a, F, Token>(&'a self, token: &'a Token, f: F) -> Option<&'a T>
+    where
+        F: Fn(&T) -> bool,
+        Token: crate::token::traits::GhostBorrow<'brand>,
+    {
+        self.iter(token).find(|&item| f(item))
+    }
+
+    #[inline(always)]
+    fn any_ref<F, Token>(&self, token: &Token, f: F) -> bool
+    where
+        F: Fn(&T) -> bool,
+        Token: crate::token::traits::GhostBorrow<'brand>,
+    {
+        self.iter(token).any(|item| f(item))
+    }
+
+    #[inline(always)]
+    fn all_ref<F, Token>(&self, token: &Token, f: F) -> bool
+    where
+        F: Fn(&T) -> bool,
+        Token: crate::token::traits::GhostBorrow<'brand>,
+    {
+        self.iter(token).all(|item| f(item))
     }
 }
 
@@ -343,6 +490,25 @@ mod tests {
             assert_eq!(*deque.get(&token, 1).unwrap(), 4);
             assert_eq!(*deque.get(&token, 2).unwrap(), 5);
             assert_eq!(*deque.get(&token, 3).unwrap(), 6);
+        });
+    }
+
+    #[test]
+    fn test_iter_and_zero_copy() {
+        GhostToken::new(|mut token| {
+            let mut deque: BrandedDeque<'_, u32, 4> = BrandedDeque::new();
+            deque.push_back(1).unwrap();
+            deque.push_back(2).unwrap();
+            deque.push_back(3).unwrap();
+
+            // Test iter
+            let collected: Vec<u32> = deque.iter(&token).copied().collect();
+            assert_eq!(collected, vec![1, 2, 3]);
+
+            // Test zero copy ops
+            assert_eq!(deque.find_ref(&token, |&x| x == 2), Some(&2));
+            assert!(deque.any_ref(&token, |&x| x == 3));
+            assert!(deque.all_ref(&token, |&x| x > 0));
         });
     }
 }

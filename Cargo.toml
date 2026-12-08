@@ -2,49 +2,30 @@
 name = "halo"
 version = "0.1.0"
 edition = "2021"
-authors = ["Ryan Clanton <ryanclanton@outlook.com>"]
-description = "A protective toolkit for safe, high-performance data structures using ghost tokens"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/ryancinsight/halo"
-readme = "README.md"
-keywords = ["ghost-cell", "data-structures", "concurrency", "memory-safety", "performance"]
-categories = ["data-structures", "concurrency", "memory-management"]
 
 [dependencies]
+rand = "0.8"
+smallvec = "1.11"
+crossbeam = "0.8"
+parking_lot = "0.12"
+tracing = "0.1"
+tokio = { version = "1.36", features = ["full"] }
 anyhow = "1.0"
-crossbeam-utils = "0.8"
-rayon = { version = "1.8", optional = true }
-tracing = { version = "0.1", optional = true }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-num-traits = "0.2"
-zerocopy = "0.7"
+rayon = "1.10"
+libc = "0.2"
+rkyv = "0.7"
+wgpu = "0.19"
+bytemuck = "1.14"
+futures = "0.3"
+syn = "2.0"
+quote = "1.0"
+proc-macro2 = "1.0"
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading"] }
 proptest = { version = "1.4", optional = true }
 
 [dev-dependencies]
 criterion = "0.5"
 proptest = "1.4"
-loom = "0.7"
-
-[[bench]]
-name = "halo_benchmark"
-harness = false
-
-[[bench]]
-name = "ghostcell_benchmark"
-harness = false
-
-[[bench]]
-name = "collections_benchmark"
-harness = false
-
-[[bench]]
-name = "dag_benchmark"
-harness = false
-
-[[bench]]
-name = "collection_performance"
-harness = false
 
 [[bench]]
 name = "binary_heap_benchmark"
@@ -54,19 +35,13 @@ harness = false
 name = "lru_cache_benchmark"
 harness = false
 
-[[bin]]
-name = "analyze_performance"
-path = "analyze_performance.rs"
-
 [features]
-default = []
-parallel = ["rayon"]
-tracing = ["dep:tracing"]
 proptest = ["dep:proptest"]
 
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-panic = "abort"
-debug = true
+[[bench]]
+name = "bplus_tree_benchmark"
+harness = false
+
+[[test]]
+name = "bplus_tree_proptest"
+path = "tests/bplus_tree_proptest.rs"

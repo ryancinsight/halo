@@ -12,6 +12,7 @@ pub struct EccEdge {
 }
 
 impl EccEdge {
+    /// Creates a new unweighted edge.
     #[inline]
     pub fn new(source: usize, target: usize) -> Self {
         Self {
@@ -21,6 +22,7 @@ impl EccEdge {
         }
     }
 
+    /// Creates a new weighted edge.
     #[inline]
     pub fn with_weight(source: usize, target: usize, weight: i32) -> Self {
         Self {
@@ -50,8 +52,8 @@ impl EdgeCentricStorage {
         let n = adjacency.len();
         let mut degrees = vec![0; n];
         let mut all_edges = Vec::new();
-        let mut weights = Vec::new();
-        let mut has_weights = false;
+        let weights = Vec::new();
+        let has_weights = false;
 
         // Collect all edges
         for (u, neighbors) in adjacency.iter().enumerate() {
@@ -108,9 +110,7 @@ impl EdgeCentricStorage {
     #[inline]
     pub fn has_edge(&self, source: usize, target: usize) -> bool {
         let edges = self.edges_from(source);
-        edges
-            .binary_search_by_key(&target, |e| e.target)
-            .is_ok()
+        edges.binary_search_by_key(&target, |e| e.target).is_ok()
     }
 
     /// Iterator over all edges

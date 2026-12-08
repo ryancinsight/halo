@@ -1,34 +1,190 @@
 //! `BrandedDoublyLinkedList` — a token-gated doubly linked list.
 //!
-//! This implementation uses a `BrandedVec` as the backing storage (arena) for nodes,
+//! This implementation uses a `BrandedPool` as the backing storage for nodes,
 //! allowing safe index-based pointers with the `GhostCell` pattern.
 //! It supports O(1) insertion and removal at arbitrary positions via Cursors.
 
-use crate::GhostToken;
-use crate::collections::vec::BrandedVec;
+use crate::alloc::pool::{PoolView, PoolViewMut};
+use crate::alloc::BrandedPool;
+use crate::collections::ZeroCopyOps;
+// use crate::GhostCell;
+// use crate::GhostToken;
 use core::fmt;
+use core::marker::PhantomData;
 
-/// A node in the doubly linked list.
-#[derive(Debug, Clone)]
-struct Node<T> {
-    value: T,
+/// Internal node structure.
+struct ListNode<T> {
     prev: Option<usize>,
     next: Option<usize>,
+    value: T,
+}
+use crate::token::traits::{GhostBorrow, GhostBorrowMut};
+
+/// Zero-cost iterator for BrandedDoublyLinkedList.
+struct BrandedDoublyLinkedListIter<'a, 'brand, T, Token>
+where
+    Token: GhostBorrow<'brand>,
+{
+    view: PoolView<'a, ListNode<T>>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    remaining: usize,
+    _phantom: PhantomData<(&'a Token, &'brand ())>,
 }
 
-/// A slot in the backing storage, either occupied by a node or free.
-#[derive(Debug, Clone)]
-enum Slot<T> {
-    Occupied(Node<T>),
-    Free(Option<usize>), // Next free slot index
+impl<'a, 'brand, T, Token> Iterator for BrandedDoublyLinkedListIter<'a, 'brand, T, Token>
+where
+    T: 'a,
+    Token: GhostBorrow<'brand>,
+{
+    type Item = &'a T;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let idx = self.head?;
+        // Check occupancy (sanity check, though pool should be valid)
+        if idx < self.view.storage.len() {
+             unsafe {
+                let node = &self.view.storage[idx].occupied;
+                self.head = node.next;
+                self.remaining -= 1;
+                Some(&node.value)
+            }
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
 }
+
+impl<'a, 'brand, T, Token> DoubleEndedIterator for BrandedDoublyLinkedListIter<'a, 'brand, T, Token>
+where
+    T: 'a,
+    Token: GhostBorrow<'brand>,
+{
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let idx = self.tail?;
+        if idx < self.view.storage.len() {
+             unsafe {
+                let node = &self.view.storage[idx].occupied;
+                self.tail = node.prev;
+                self.remaining -= 1;
+                Some(&node.value)
+            }
+        } else {
+            None
+        }
+    }
+}
+
+impl<'a, 'brand, T, Token> std::iter::FusedIterator for BrandedDoublyLinkedListIter<'a, 'brand, T, Token>
+where
+    T: 'a,
+    Token: GhostBorrow<'brand>,
+{}
+
+impl<'a, 'brand, T, Token> ExactSizeIterator for BrandedDoublyLinkedListIter<'a, 'brand, T, Token>
+where
+    T: 'a,
+    Token: GhostBorrow<'brand>,
+{}
+
+/// Mutable iterator for BrandedDoublyLinkedList.
+struct BrandedDoublyLinkedListIterMut<'a, 'brand, T, Token>
+where
+    Token: GhostBorrowMut<'brand>,
+{
+    view: PoolViewMut<'a, ListNode<T>>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    remaining: usize,
+    _phantom: PhantomData<(&'a mut Token, &'brand ())>,
+}
+
+impl<'a, 'brand, T, Token> Iterator for BrandedDoublyLinkedListIterMut<'a, 'brand, T, Token>
+where
+    T: 'a,
+    Token: GhostBorrowMut<'brand>,
+{
+    type Item = &'a mut T;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let idx = self.head?;
+        unsafe {
+            if idx >= self.view.storage.len() {
+                return None;
+            }
+            let ptr = self.view.storage.as_mut_ptr().add(idx);
+            let node = &mut (*ptr).occupied;
+            self.head = node.next;
+            self.remaining -= 1;
+            Some(&mut node.value)
+        }
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<'a, 'brand, T, Token> DoubleEndedIterator for BrandedDoublyLinkedListIterMut<'a, 'brand, T, Token>
+where
+    T: 'a,
+    Token: GhostBorrowMut<'brand>,
+{
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let idx = self.tail?;
+        unsafe {
+            if idx >= self.view.storage.len() {
+                return None;
+            }
+            let ptr = self.view.storage.as_mut_ptr().add(idx);
+            let node = &mut (*ptr).occupied;
+            self.tail = node.prev;
+            self.remaining -= 1;
+            Some(&mut node.value)
+        }
+    }
+}
+
+impl<'a, 'brand, T, Token> std::iter::FusedIterator for BrandedDoublyLinkedListIterMut<'a, 'brand, T, Token>
+where
+    T: 'a,
+    Token: GhostBorrowMut<'brand>,
+{}
+
+impl<'a, 'brand, T, Token> ExactSizeIterator for BrandedDoublyLinkedListIterMut<'a, 'brand, T, Token>
+where
+    T: 'a,
+    Token: GhostBorrowMut<'brand>,
+{}
 
 /// A doubly linked list with token-gated access.
 pub struct BrandedDoublyLinkedList<'brand, T> {
-    storage: BrandedVec<'brand, Slot<T>>,
+    /// Pool storage for nodes.
+    pool: BrandedPool<'brand, ListNode<T>>,
     head: Option<usize>,
     tail: Option<usize>,
-    free_head: Option<usize>,
     len: usize,
 }
 
@@ -36,10 +192,9 @@ impl<'brand, T> BrandedDoublyLinkedList<'brand, T> {
     /// Creates a new empty doubly linked list.
     pub fn new() -> Self {
         Self {
-            storage: BrandedVec::new(),
+            pool: BrandedPool::new(),
             head: None,
             tail: None,
-            free_head: None,
             len: 0,
         }
     }
@@ -55,69 +210,35 @@ impl<'brand, T> BrandedDoublyLinkedList<'brand, T> {
     }
 
     /// Clears the list, removing all elements.
-    pub fn clear(&mut self, token: &mut GhostToken<'brand>) {
-        // We can just reset everything, effectively dropping all elements
-        // when the storage vector is cleared.
-        // However, BrandedVec doesn't expose clear() directly on inner.
-        // But we can rebuild it or iterate and pop.
+    pub fn clear<Token>(&mut self, token: &mut Token)
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         while self.pop_front(token).is_some() {}
-    }
-
-    /// Allocates a new node slot, potentially reusing a free one.
-    fn alloc(&mut self, token: &mut GhostToken<'brand>, value: T) -> usize {
-        if let Some(free_idx) = self.free_head {
-            // Reuse free slot
-            let slot = self.storage.borrow_mut(token, free_idx);
-            let next_free = match slot {
-                Slot::Free(next) => *next,
-                _ => panic!("Corrupted free list"),
-            };
-            *slot = Slot::Occupied(Node {
-                value,
-                prev: None,
-                next: None,
-            });
-            self.free_head = next_free;
-            free_idx
-        } else {
-            // Push new slot
-            let idx = self.storage.len();
-            self.storage.push(Slot::Occupied(Node {
-                value,
-                prev: None,
-                next: None,
-            }));
-            idx
-        }
-    }
-
-    /// Frees a node slot.
-    fn free(&mut self, token: &mut GhostToken<'brand>, idx: usize) {
-        let slot = self.storage.borrow_mut(token, idx);
-        // We don't need the value anymore, it's already moved out or dropped.
-        // But we need to be careful not to drop uninitialized memory if we used ptr::read.
-        // Here we assume the slot currently contains a valid Occupied node that we are overwriting.
-        *slot = Slot::Free(self.free_head);
-        self.free_head = Some(idx);
     }
 
     /// Pushes an element to the front of the list.
     ///
     /// Returns the index of the newly created node.
-    pub fn push_front(&mut self, token: &mut GhostToken<'brand>, value: T) -> usize {
-        let new_idx = self.alloc(token, value);
+    pub fn push_front<Token>(&mut self, token: &mut Token, value: T) -> usize
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
+        let node = ListNode {
+            prev: None,
+            next: self.head,
+            value,
+        };
+
+        let new_idx = self.pool.alloc(token, node);
         let old_head = self.head;
 
         if let Some(head_idx) = old_head {
-            if let Slot::Occupied(node) = self.storage.borrow_mut(token, head_idx) {
+            if let Some(node) = self.pool.get_mut(token, head_idx) {
                 node.prev = Some(new_idx);
             }
         } else {
             self.tail = Some(new_idx);
-        }
-
-        if let Slot::Occupied(node) = self.storage.borrow_mut(token, new_idx) {
-            node.next = old_head;
         }
 
         self.head = Some(new_idx);
@@ -128,20 +249,25 @@ impl<'brand, T> BrandedDoublyLinkedList<'brand, T> {
     /// Pushes an element to the back of the list.
     ///
     /// Returns the index of the newly created node.
-    pub fn push_back(&mut self, token: &mut GhostToken<'brand>, value: T) -> usize {
-        let new_idx = self.alloc(token, value);
+    pub fn push_back<Token>(&mut self, token: &mut Token, value: T) -> usize
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
+        let node = ListNode {
+            prev: self.tail,
+            next: None,
+            value,
+        };
+
+        let new_idx = self.pool.alloc(token, node);
         let old_tail = self.tail;
 
         if let Some(tail_idx) = old_tail {
-            if let Slot::Occupied(node) = self.storage.borrow_mut(token, tail_idx) {
+            if let Some(node) = self.pool.get_mut(token, tail_idx) {
                 node.next = Some(new_idx);
             }
         } else {
             self.head = Some(new_idx);
-        }
-
-        if let Slot::Occupied(node) = self.storage.borrow_mut(token, new_idx) {
-            node.prev = old_tail;
         }
 
         self.tail = Some(new_idx);
@@ -149,112 +275,84 @@ impl<'brand, T> BrandedDoublyLinkedList<'brand, T> {
         new_idx
     }
 
-    /// Returns a reference to the element at the given index.
-    ///
-    /// Returns `None` if the index is invalid or the slot is free.
-    pub fn get<'a>(&'a self, token: &'a GhostToken<'brand>, idx: usize) -> Option<&'a T> {
-        match self.storage.get(token, idx) {
-            Some(Slot::Occupied(node)) => Some(&node.value),
-            _ => None,
-        }
-    }
-
-    /// Returns a mutable reference to the element at the given index.
-    ///
-    /// Returns `None` if the index is invalid or the slot is free.
-    pub fn get_mut<'a>(
-        &'a self,
-        token: &'a mut GhostToken<'brand>,
-        idx: usize,
-    ) -> Option<&'a mut T> {
-        match self.storage.get_mut(token, idx) {
-            Some(Slot::Occupied(node)) => Some(&mut node.value),
-            _ => None,
-        }
-    }
-
     /// Moves the node at `idx` to the front of the list.
     ///
     /// # Panics
     /// Panics if `idx` does not point to a valid occupied node.
-    pub fn move_to_front(&mut self, token: &mut GhostToken<'brand>, idx: usize) {
+    pub fn move_to_front<Token>(&mut self, token: &mut Token, idx: usize)
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         if self.head == Some(idx) {
             return;
         }
 
         // Detach from current position
         let (prev, next) = {
-            let node = match self.storage.borrow_mut(token, idx) {
-                Slot::Occupied(node) => node,
-                _ => panic!("Node not found at index {}", idx),
-            };
+            let node = self
+                .pool
+                .get_mut(token, idx)
+                .expect("invariant: idx is an occupied node");
             (node.prev, node.next)
         };
 
         // Update neighbors
         if let Some(p) = prev {
-            if let Slot::Occupied(node) = self.storage.borrow_mut(token, p) {
+            if let Some(node) = self.pool.get_mut(token, p) {
                 node.next = next;
             }
         } else {
-            // idx was head (handled by early return, but for completeness)
             self.head = next;
         }
 
         if let Some(n) = next {
-            if let Slot::Occupied(node) = self.storage.borrow_mut(token, n) {
+            if let Some(node) = self.pool.get_mut(token, n) {
                 node.prev = prev;
             }
         } else {
-            // idx was tail
             self.tail = prev;
         }
 
         // Attach to front
         let old_head = self.head;
         if let Some(h) = old_head {
-            if let Slot::Occupied(node) = self.storage.borrow_mut(token, h) {
+            if let Some(node) = self.pool.get_mut(token, h) {
                 node.prev = Some(idx);
             }
         } else {
-            // List was empty (impossible if idx was in it) or became empty
             self.tail = Some(idx);
         }
 
-        if let Slot::Occupied(node) = self.storage.borrow_mut(token, idx) {
+        if let Some(node) = self.pool.get_mut(token, idx) {
             node.prev = None;
             node.next = old_head;
         }
 
         self.head = Some(idx);
+||||||| 60196f8
+=======
+>>>>>>> origin/main
     }
 
     /// Pops an element from the front of the list.
-    pub fn pop_front(&mut self, token: &mut GhostToken<'brand>) -> Option<T> {
+    pub fn pop_front<Token>(&mut self, token: &mut Token) -> Option<T>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         let head_idx = self.head?;
-        let head_slot = self.storage.borrow_mut(token, head_idx);
 
-        // Extract value and replace with Free marker placeholder
-        // (We will fix the Free marker's next pointer in free())
-        let node = match std::mem::replace(head_slot, Slot::Free(None)) {
-             Slot::Occupied(node) => node,
-             _ => panic!("Corrupted list: head points to free slot"),
-        };
-
+        // We use take to extract value and free the slot
+        let node = unsafe { self.pool.take(token, head_idx) };
         let next_idx = node.next;
 
-        // Fix up the free list
-        *head_slot = Slot::Free(self.free_head);
-        self.free_head = Some(head_idx);
-
         if let Some(next) = next_idx {
-             if let Slot::Occupied(node) = self.storage.borrow_mut(token, next) {
-                 node.prev = None;
-             }
-             self.head = Some(next);
+            if let Some(next_node) = self.pool.get_mut(token, next) {
+                next_node.prev = None;
+            }
+            self.head = Some(next);
         } else {
-             self.head = None;
-             self.tail = None;
+            self.head = None;
+            self.tail = None;
         }
 
         self.len -= 1;
@@ -262,23 +360,18 @@ impl<'brand, T> BrandedDoublyLinkedList<'brand, T> {
     }
 
     /// Pops an element from the back of the list.
-    pub fn pop_back(&mut self, token: &mut GhostToken<'brand>) -> Option<T> {
+    pub fn pop_back<Token>(&mut self, token: &mut Token) -> Option<T>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         let tail_idx = self.tail?;
-        let tail_slot = self.storage.borrow_mut(token, tail_idx);
 
-        let node = match std::mem::replace(tail_slot, Slot::Free(None)) {
-             Slot::Occupied(node) => node,
-             _ => panic!("Corrupted list: tail points to free slot"),
-        };
-
+        let node = unsafe { self.pool.take(token, tail_idx) };
         let prev_idx = node.prev;
 
-        *tail_slot = Slot::Free(self.free_head);
-        self.free_head = Some(tail_idx);
-
         if let Some(prev) = prev_idx {
-            if let Slot::Occupied(node) = self.storage.borrow_mut(token, prev) {
-                node.next = None;
+            if let Some(prev_node) = self.pool.get_mut(token, prev) {
+                prev_node.next = None;
             }
             self.tail = Some(prev);
         } else {
@@ -291,21 +384,179 @@ impl<'brand, T> BrandedDoublyLinkedList<'brand, T> {
     }
 
     /// Returns a reference to the front element.
-    pub fn front<'a>(&'a self, token: &'a GhostToken<'brand>) -> Option<&'a T> {
+    pub fn front<'a, Token>(&'a self, token: &'a Token) -> Option<&'a T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         let head_idx = self.head?;
-        match self.storage.borrow(token, head_idx) {
-            Slot::Occupied(node) => Some(&node.value),
-            _ => None,
-        }
+        let node = self.pool.get(token, head_idx)?;
+        Some(&node.value)
     }
 
     /// Returns a reference to the back element.
-    pub fn back<'a>(&'a self, token: &'a GhostToken<'brand>) -> Option<&'a T> {
+    pub fn back<'a, Token>(&'a self, token: &'a Token) -> Option<&'a T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         let tail_idx = self.tail?;
-        match self.storage.borrow(token, tail_idx) {
-            Slot::Occupied(node) => Some(&node.value),
-            _ => None,
+        let node = self.pool.get(token, tail_idx)?;
+        Some(&node.value)
+    }
+
+    /// Returns a reference to the element at the given index.
+    pub fn get<'a, Token>(&'a self, token: &'a Token, index: usize) -> Option<&'a T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
+        let node = self.pool.get(token, index)?;
+        Some(&node.value)
+    }
+
+    /// Returns a mutable reference to the element at the given index.
+    pub fn get_mut<'a, Token>(
+        &'a mut self,
+        token: &'a mut Token,
+        index: usize,
+    ) -> Option<&'a mut T>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
+        let node = self.pool.get_mut(token, index)?;
+        Some(&mut node.value)
+    }
+
+    /// Iterates over the list elements.
+    pub fn iter<'a, Token>(
+        &'a self,
+        token: &'a Token,
+    ) -> impl Iterator<Item = &'a T> + DoubleEndedIterator + ExactSizeIterator + std::iter::FusedIterator + 'a + use<'a, 'brand, T, Token>
+    where
+        Token: GhostBorrow<'brand>,
+    {
+        BrandedDoublyLinkedListIter::<_, Token> {
+            view: self.pool.view(token),
+            head: self.head,
+            tail: self.tail,
+            remaining: self.len,
+            _phantom: PhantomData,
         }
+    }
+
+    /// Iterates over the list elements (mutable).
+    pub fn iter_mut<'a, Token>(
+        &'a self,
+        token: &'a mut Token,
+    ) -> impl Iterator<Item = &'a mut T> + DoubleEndedIterator + ExactSizeIterator + std::iter::FusedIterator + 'a + use<'a, 'brand, T, Token>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
+        BrandedDoublyLinkedListIterMut::<_, Token> {
+            view: self.pool.view_mut(token),
+            head: self.head,
+            tail: self.tail,
+            remaining: self.len,
+            _phantom: PhantomData,
+        }
+    }
+
+    /// Moves an existing element to the front of the list.
+    pub fn move_to_front<Token>(&mut self, token: &mut Token, index: usize)
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
+        if self.head == Some(index) {
+            return;
+        }
+
+        // Detach
+        let (prev, next) = {
+            let node = self
+                .pool
+                .get(token, index)
+                .expect("Index out of bounds or invalid");
+            (node.prev, node.next)
+        };
+
+        if let Some(prev_idx) = prev {
+            if let Some(node) = self.pool.get_mut(token, prev_idx) {
+                node.next = next;
+            }
+        } else {
+            // It was head, but we checked that
+        }
+
+        if let Some(next_idx) = next {
+            if let Some(node) = self.pool.get_mut(token, next_idx) {
+                node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+
+        // Attach to front
+        let old_head = self.head;
+        if let Some(head_idx) = old_head {
+            if let Some(node) = self.pool.get_mut(token, head_idx) {
+                node.prev = Some(index);
+            }
+        }
+
+        if let Some(node) = self.pool.get_mut(token, index) {
+            node.prev = None;
+            node.next = old_head;
+        }
+
+        self.head = Some(index);
+    }
+
+    /// Moves an existing element to the back of the list.
+    pub fn move_to_back<Token>(&mut self, token: &mut Token, index: usize)
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
+        if self.tail == Some(index) {
+            return;
+        }
+
+        // Detach
+        let (prev, next) = {
+            let node = self
+                .pool
+                .get(token, index)
+                .expect("Index out of bounds or invalid");
+            (node.prev, node.next)
+        };
+
+        if let Some(prev_idx) = prev {
+            if let Some(node) = self.pool.get_mut(token, prev_idx) {
+                node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+
+        if let Some(next_idx) = next {
+            if let Some(node) = self.pool.get_mut(token, next_idx) {
+                node.prev = prev;
+            }
+        } else {
+            // It was tail, but we checked that
+        }
+
+        // Attach to back
+        let old_tail = self.tail;
+        if let Some(tail_idx) = old_tail {
+            if let Some(node) = self.pool.get_mut(token, tail_idx) {
+                node.next = Some(index);
+            }
+        }
+
+        if let Some(node) = self.pool.get_mut(token, index) {
+            node.prev = old_tail;
+            node.next = None;
+        }
+
+        self.tail = Some(index);
     }
 
     /// Creates a cursor at the front of the list.
@@ -336,6 +587,59 @@ impl<'brand, T> Default for BrandedDoublyLinkedList<'brand, T> {
     }
 }
 
+// Implement Drop
+impl<'brand, T> Drop for BrandedDoublyLinkedList<'brand, T> {
+    fn drop(&mut self) {
+        let mut current = self.head;
+        while let Some(idx) = current {
+            if let Some(node) = self.pool.get_mut_exclusive(idx) {
+                current = node.next;
+                // Node destructor will run when pool is dropped, but values need dropping now?
+                // PoolSlot::Occupied(T) owns T.
+                // When pool drops, all slots drop. T drops.
+                // If we don't clear the list, T will be dropped when Pool drops.
+                // BUT if Pool is shared and we drop list, we want to free nodes in the pool?
+                // If Pool is OWNED by List (it is: `pool: BrandedPool`), then dropping pool drops all T.
+                // So we don't need manual drop logic if `PoolSlot` handles drop.
+                // `PoolSlot` is an enum with `Occupied(T)`. Drop of enum drops T.
+                // So this Drop impl is actually redundant if we own the pool!
+
+                // Wait, if we used `BrandedPool` as a shared structure (passed in), we would need to free.
+                // But `BrandedDoublyLinkedList` OWNS `BrandedPool`.
+                // So we can just let `BrandedPool` drop.
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+impl<'brand, T> ZeroCopyOps<'brand, T> for BrandedDoublyLinkedList<'brand, T> {
+    fn find_ref<'a, F, Token>(&'a self, token: &'a Token, f: F) -> Option<&'a T>
+    where
+        F: Fn(&T) -> bool,
+        Token: crate::token::traits::GhostBorrow<'brand>,
+    {
+        self.iter(token).find(|&item| f(item))
+    }
+
+    fn any_ref<F, Token>(&self, token: &Token, f: F) -> bool
+    where
+        F: Fn(&T) -> bool,
+        Token: crate::token::traits::GhostBorrow<'brand>,
+    {
+        self.iter(token).any(|item| f(item))
+    }
+
+    fn all_ref<F, Token>(&self, token: &Token, f: F) -> bool
+    where
+        F: Fn(&T) -> bool,
+        Token: crate::token::traits::GhostBorrow<'brand>,
+    {
+        self.iter(token).all(|item| f(item))
+    }
+}
+
 /// A mutable cursor for the linked list.
 pub struct CursorMut<'a, 'brand, T> {
     list: &'a mut BrandedDoublyLinkedList<'brand, T>,
@@ -350,42 +654,50 @@ impl<'a, 'brand, T> CursorMut<'a, 'brand, T> {
     }
 
     /// Returns a reference to the current element.
-    pub fn current<'b>(&'b self, token: &'b GhostToken<'brand>) -> Option<&'b T> {
+    pub fn current<'b, Token>(&'b self, token: &'b Token) -> Option<&'b T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         let idx = self.current?;
-        match self.list.storage.borrow(token, idx) {
-            Slot::Occupied(node) => Some(&node.value),
-            _ => None,
-        }
+        let node = self.list.pool.get(token, idx)?;
+        Some(&node.value)
     }
 
     /// Returns a mutable reference to the current element.
-    pub fn current_mut<'b>(&'b mut self, token: &'b mut GhostToken<'brand>) -> Option<&'b mut T> {
+    pub fn current_mut<'b, Token>(&'b mut self, token: &'b mut Token) -> Option<&'b mut T>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         let idx = self.current?;
-        match self.list.storage.borrow_mut(token, idx) {
-            Slot::Occupied(node) => Some(&mut node.value),
-            _ => None,
-        }
+        let node = self.list.pool.get_mut(token, idx)?;
+        Some(&mut node.value)
     }
 
     /// Moves the cursor to the next element.
-    pub fn move_next(&mut self, token: &GhostToken<'brand>) {
+    pub fn move_next<Token>(&mut self, token: &Token)
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if let Some(curr_idx) = self.current {
-            if let Slot::Occupied(node) = self.list.storage.borrow(token, curr_idx) {
+            if let Some(node) = self.list.pool.get(token, curr_idx) {
                 self.current = node.next;
                 if self.current.is_some() {
                     self.index += 1;
                 }
             }
         } else {
-             self.current = self.list.head;
-             self.index = 0;
+            self.current = self.list.head;
+            self.index = 0;
         }
     }
 
     /// Moves the cursor to the previous element.
-    pub fn move_prev(&mut self, token: &GhostToken<'brand>) {
+    pub fn move_prev<Token>(&mut self, token: &Token)
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if let Some(curr_idx) = self.current {
-            if let Slot::Occupied(node) = self.list.storage.borrow(token, curr_idx) {
+            if let Some(node) = self.list.pool.get(token, curr_idx) {
                 self.current = node.prev;
                 if self.current.is_some() {
                     self.index -= 1;
@@ -398,31 +710,29 @@ impl<'a, 'brand, T> CursorMut<'a, 'brand, T> {
     }
 
     /// Inserts a new element after the current element.
-    pub fn insert_after(&mut self, token: &mut GhostToken<'brand>, value: T) {
+    pub fn insert_after<Token>(&mut self, token: &mut Token, value: T) -> usize
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         if let Some(curr_idx) = self.current {
-            let new_idx = self.list.alloc(token, value);
+            // Read next_idx
+            let next_idx = self.list.pool.get(token, curr_idx).unwrap().next;
 
-            // Get current's next
-            let next_idx = if let Slot::Occupied(node) = self.list.storage.borrow(token, curr_idx) {
-                node.next
-            } else {
-                panic!("Corrupted list");
+            let node = ListNode {
+                prev: Some(curr_idx),
+                next: next_idx,
+                value,
             };
-
-            // Link new node
-            if let Slot::Occupied(node) = self.list.storage.borrow_mut(token, new_idx) {
-                node.prev = Some(curr_idx);
-                node.next = next_idx;
-            }
+            let new_idx = self.list.pool.alloc(token, node);
 
             // Update current's next
-            if let Slot::Occupied(node) = self.list.storage.borrow_mut(token, curr_idx) {
+            if let Some(node) = self.list.pool.get_mut(token, curr_idx) {
                 node.next = Some(new_idx);
             }
 
             // Update next's prev or tail
             if let Some(next) = next_idx {
-                if let Slot::Occupied(node) = self.list.storage.borrow_mut(token, next) {
+                if let Some(node) = self.list.pool.get_mut(token, next) {
                     node.prev = Some(new_idx);
                 }
             } else {
@@ -430,38 +740,40 @@ impl<'a, 'brand, T> CursorMut<'a, 'brand, T> {
             }
 
             self.list.len += 1;
+            new_idx
         } else if self.list.is_empty() {
-            self.list.push_back(token, value);
+            let new_idx = self.list.push_back(token, value);
             self.current = self.list.head;
+            new_idx
+        } else {
+            panic!("Cannot insert after None cursor on non-empty list");
         }
     }
 
     /// Inserts a new element before the current element.
-    pub fn insert_before(&mut self, token: &mut GhostToken<'brand>, value: T) {
-         if let Some(curr_idx) = self.current {
-            let new_idx = self.list.alloc(token, value);
+    pub fn insert_before<Token>(&mut self, token: &mut Token, value: T) -> usize
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
+        if let Some(curr_idx) = self.current {
+            // Read prev_idx
+            let prev_idx = self.list.pool.get(token, curr_idx).unwrap().prev;
 
-            // Get current's prev
-            let prev_idx = if let Slot::Occupied(node) = self.list.storage.borrow(token, curr_idx) {
-                node.prev
-            } else {
-                panic!("Corrupted list");
+            let node = ListNode {
+                prev: prev_idx,
+                next: Some(curr_idx),
+                value,
             };
-
-            // Link new node
-            if let Slot::Occupied(node) = self.list.storage.borrow_mut(token, new_idx) {
-                node.prev = prev_idx;
-                node.next = Some(curr_idx);
-            }
+            let new_idx = self.list.pool.alloc(token, node);
 
             // Update current's prev
-            if let Slot::Occupied(node) = self.list.storage.borrow_mut(token, curr_idx) {
+            if let Some(node) = self.list.pool.get_mut(token, curr_idx) {
                 node.prev = Some(new_idx);
             }
 
             // Update prev's next or head
             if let Some(prev) = prev_idx {
-                if let Slot::Occupied(node) = self.list.storage.borrow_mut(token, prev) {
+                if let Some(node) = self.list.pool.get_mut(token, prev) {
                     node.next = Some(new_idx);
                 }
             } else {
@@ -470,25 +782,30 @@ impl<'a, 'brand, T> CursorMut<'a, 'brand, T> {
 
             self.list.len += 1;
             self.index += 1;
+            new_idx
         } else if self.list.is_empty() {
-            self.list.push_front(token, value);
+            let new_idx = self.list.push_front(token, value);
             self.current = self.list.head;
+            new_idx
+        } else {
+            panic!("Cannot insert before None cursor on non-empty list");
         }
     }
 
     /// Removes the current element. The cursor moves to the next element.
-    pub fn remove_current(&mut self, token: &mut GhostToken<'brand>) -> Option<T> {
+    pub fn remove_current<Token>(&mut self, token: &mut Token) -> Option<T>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         let curr_idx = self.current?;
 
-        let (prev_idx, next_idx) = if let Slot::Occupied(node) = self.list.storage.borrow(token, curr_idx) {
-            (node.prev, node.next)
-        } else {
-            panic!("Corrupted list");
-        };
+        let node = unsafe { self.list.pool.take(token, curr_idx) };
+        let prev_idx = node.prev;
+        let next_idx = node.next;
 
         // Update prev node or head
         if let Some(prev) = prev_idx {
-            if let Slot::Occupied(node) = self.list.storage.borrow_mut(token, prev) {
+            if let Some(node) = self.list.pool.get_mut(token, prev) {
                 node.next = next_idx;
             }
         } else {
@@ -497,22 +814,12 @@ impl<'a, 'brand, T> CursorMut<'a, 'brand, T> {
 
         // Update next node or tail
         if let Some(next) = next_idx {
-            if let Slot::Occupied(node) = self.list.storage.borrow_mut(token, next) {
+            if let Some(node) = self.list.pool.get_mut(token, next) {
                 node.prev = prev_idx;
             }
         } else {
             self.list.tail = prev_idx;
         }
-
-        // Extract value and free slot
-        let slot = self.list.storage.borrow_mut(token, curr_idx);
-        let node = match std::mem::replace(slot, Slot::Free(None)) {
-             Slot::Occupied(node) => node,
-             _ => panic!("Corrupted list"),
-        };
-
-        *slot = Slot::Free(self.list.free_head);
-        self.list.free_head = Some(curr_idx);
 
         self.list.len -= 1;
         self.current = next_idx;
@@ -541,17 +848,44 @@ mod tests {
         GhostToken::new(|mut token| {
             let mut list = BrandedDoublyLinkedList::new();
 
-            list.push_back(&mut token, 1);
-            list.push_back(&mut token, 2);
-            list.push_front(&mut token, 0);
+            let idx1 = list.push_back(&mut token, 1);
+            let idx2 = list.push_back(&mut token, 2);
+            let idx0 = list.push_front(&mut token, 0);
 
             assert_eq!(list.len(), 3);
+            assert_eq!(idx1, 0); // First alloc
+            assert_eq!(idx2, 1); // Second alloc
+            assert_eq!(idx0, 2); // Third alloc
 
             assert_eq!(list.pop_front(&mut token), Some(0));
             assert_eq!(list.pop_back(&mut token), Some(2));
             assert_eq!(list.pop_back(&mut token), Some(1));
             assert_eq!(list.pop_back(&mut token), None);
             assert!(list.is_empty());
+        });
+    }
+
+    #[test]
+    fn test_move_to_front() {
+        GhostToken::new(|mut token| {
+            let mut list = BrandedDoublyLinkedList::new();
+            let idx1 = list.push_back(&mut token, 1); // Head
+            let idx2 = list.push_back(&mut token, 2);
+            let idx3 = list.push_back(&mut token, 3); // Tail
+
+            // List: 1, 2, 3
+            list.move_to_front(&mut token, idx2);
+            // List: 2, 1, 3
+            assert_eq!(list.front(&token), Some(&2));
+            assert_eq!(list.back(&token), Some(&3));
+
+            list.move_to_front(&mut token, idx3);
+            // List: 3, 2, 1
+            assert_eq!(list.front(&token), Some(&3));
+            assert_eq!(list.back(&token), Some(&1));
+
+            list.move_to_front(&mut token, idx3); // Already front
+            assert_eq!(list.front(&token), Some(&3));
         });
     }
 
@@ -602,13 +936,32 @@ mod tests {
             assert_eq!(cursor.current(&token), Some(&1));
 
             cursor.remove_current(&mut token); // Remove 1
-            // List should be 2, 3
-            // Cursor moves to next: 2
+                                               // List should be 2, 3
+                                               // Cursor moves to next: 2
             assert_eq!(cursor.current(&token), Some(&2));
             assert_eq!(list.len(), 2);
 
             assert_eq!(list.pop_front(&mut token), Some(2));
             assert_eq!(list.pop_front(&mut token), Some(3));
+        });
+    }
+
+    #[test]
+    fn test_iter_and_zero_copy() {
+        GhostToken::new(|mut token| {
+            let mut list = BrandedDoublyLinkedList::new();
+            list.push_back(&mut token, 1);
+            list.push_back(&mut token, 2);
+            list.push_back(&mut token, 3);
+
+            // Test iter
+            let collected: Vec<i32> = list.iter(&token).copied().collect();
+            assert_eq!(collected, vec![1, 2, 3]);
+
+            // Test zero copy ops
+            assert_eq!(list.find_ref(&token, |&x| x == 2), Some(&2));
+            assert!(list.any_ref(&token, |&x| x == 3));
+            assert!(list.all_ref(&token, |&x| x > 0));
         });
     }
 }
