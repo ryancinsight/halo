@@ -6,9 +6,12 @@
 //! safe splitting of the tree into disjoint mutable regions for parallel processing.
 
 use crate::collections::{BrandedCollection, BrandedVec};
-use crate::{GhostCell, GhostToken};
+use crate::token::traits::{GhostBorrow, GhostBorrowMut};
+use crate::GhostCell;
+use std::borrow::Cow;
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
+// use core::cmp;
+// use std::mem::MaybeUninit;
 
 /// A branded Segment Tree.
 pub struct BrandedSegmentTree<'brand, T, F> {
@@ -62,7 +65,10 @@ where
     }
 
     /// Builds the tree from an initial slice.
-    pub fn build(&mut self, token: &mut GhostToken<'brand>, data: &[T]) {
+    pub fn build<Token>(&mut self, token: &mut Token, data: &[T])
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         assert!(data.len() <= self.n);
         // Reset
         for i in 0..self.tree.len() {
@@ -72,14 +78,16 @@ where
         self.build_recursive(token, data, 0, 0, self.n);
     }
 
-    fn build_recursive(
+    fn build_recursive<Token>(
         &mut self,
-        token: &mut GhostToken<'brand>,
+        token: &mut Token,
         data: &[T],
         node: usize,
         start: usize,
         end: usize,
-    ) {
+    ) where
+        Token: GhostBorrowMut<'brand>,
+    {
         if start >= end {
             return;
         }
@@ -97,26 +105,34 @@ where
         self.build_recursive(token, data, left_child, start, mid);
         self.build_recursive(token, data, right_child, mid, end);
 
-        let left_val = self.tree.borrow(token, left_child).clone();
-        let right_val = self.tree.borrow(token, right_child).clone();
-        *self.tree.borrow_mut(token, node) = (self.combinator)(&left_val, &right_val);
+        let new_val = {
+            let left_val = self.tree.borrow(token, left_child);
+            let right_val = self.tree.borrow(token, right_child);
+            (self.combinator)(left_val, right_val)
+        };
+        *self.tree.borrow_mut(token, node) = new_val;
     }
 
     /// Updates the value at `index` to `value`.
-    pub fn update(&mut self, token: &mut GhostToken<'brand>, index: usize, value: T) {
+    pub fn update<Token>(&mut self, token: &mut Token, index: usize, value: T)
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         assert!(index < self.n);
         self.update_recursive(token, 0, 0, self.n, index, value);
     }
 
-    fn update_recursive(
+    fn update_recursive<Token>(
         &mut self,
-        token: &mut GhostToken<'brand>,
+        token: &mut Token,
         node: usize,
         start: usize,
         end: usize,
         idx: usize,
         val: T,
-    ) {
+    ) where
+        Token: GhostBorrowMut<'brand>,
+    {
         if start == end - 1 {
             *self.tree.borrow_mut(token, node) = val;
             return;
@@ -133,33 +149,47 @@ where
         }
 
         // Pull up
-        let left_val = self.tree.borrow(token, left_child).clone();
-        let right_val = self.tree.borrow(token, right_child).clone();
-        *self.tree.borrow_mut(token, node) = (self.combinator)(&left_val, &right_val);
+        let new_val = {
+            let left_val = self.tree.borrow(token, left_child);
+            let right_val = self.tree.borrow(token, right_child);
+            (self.combinator)(left_val, right_val)
+        };
+        *self.tree.borrow_mut(token, node) = new_val;
     }
 
     /// Queries the range `[q_start, q_end)`.
-    pub fn query(&self, token: &GhostToken<'brand>, q_start: usize, q_end: usize) -> T {
+    pub fn query<'a, Token>(
+        &'a self,
+        token: &'a Token,
+        q_start: usize,
+        q_end: usize,
+    ) -> Cow<'a, T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if q_start >= q_end || q_start >= self.n {
-            return self.default_value.clone();
+            return Cow::Borrowed(&self.default_value);
         }
         self.query_recursive(token, 0, 0, self.n, q_start, q_end)
     }
 
-    fn query_recursive(
-        &self,
-        token: &GhostToken<'brand>,
+    fn query_recursive<'a, Token>(
+        &'a self,
+        token: &'a Token,
         node: usize,
         start: usize,
         end: usize,
         q_start: usize,
         q_end: usize,
-    ) -> T {
+    ) -> Cow<'a, T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if q_start <= start && end <= q_end {
-            return self.tree.borrow(token, node).clone();
+            return Cow::Borrowed(self.tree.borrow(token, node));
         }
         if end <= q_start || start >= q_end {
-            return self.default_value.clone();
+            return Cow::Borrowed(&self.default_value);
         }
 
         let mid = start + (end - start) / 2;
@@ -169,23 +199,28 @@ where
         let l_res = self.query_recursive(token, left_child, start, mid, q_start, q_end);
         let r_res = self.query_recursive(token, right_child, mid, end, q_start, q_end);
 
-        (self.combinator)(&l_res, &r_res)
+        Cow::Owned((self.combinator)(&l_res, &r_res))
     }
 
     /// Repair the tree consistency after bulk updates via views.
     /// This recomputes all internal nodes based on the values in the leaves.
     /// It is an O(N) operation.
-    pub fn repair(&mut self, token: &mut GhostToken<'brand>) {
+    pub fn repair<Token>(&mut self, token: &mut Token)
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         self.repair_recursive(token, 0, 0, self.n);
     }
 
-    fn repair_recursive(
+    fn repair_recursive<Token>(
         &mut self,
-        token: &mut GhostToken<'brand>,
+        token: &mut Token,
         node: usize,
         start: usize,
         end: usize,
-    ) {
+    ) where
+        Token: GhostBorrowMut<'brand>,
+    {
         if start >= end || start == end - 1 {
             return;
         }
@@ -196,9 +231,12 @@ where
         self.repair_recursive(token, left_child, start, mid);
         self.repair_recursive(token, right_child, mid, end);
 
-        let left_val = self.tree.borrow(token, left_child).clone();
-        let right_val = self.tree.borrow(token, right_child).clone();
-        *self.tree.borrow_mut(token, node) = (self.combinator)(&left_val, &right_val);
+        let new_val = {
+            let left_val = self.tree.borrow(token, left_child);
+            let right_val = self.tree.borrow(token, right_child);
+            (self.combinator)(left_val, right_val)
+        };
+        *self.tree.borrow_mut(token, node) = new_val;
     }
 
     /// Returns a mutable view of the root of the tree, allowing splitting.
@@ -236,27 +274,25 @@ where
         let left_child_idx = 2 * self.node_idx + 1;
         let right_child_idx = 2 * self.node_idx + 2;
 
-        unsafe {
-            let left = Self {
-                ptr: self.ptr,
-                node_idx: left_child_idx,
-                range_start: self.range_start,
-                range_end: mid,
-                combinator: self.combinator,
-                default_value: self.default_value,
-                _marker: PhantomData,
-            };
-            let right = Self {
-                ptr: self.ptr,
-                node_idx: right_child_idx,
-                range_start: mid,
-                range_end: self.range_end,
-                combinator: self.combinator,
-                default_value: self.default_value,
-                _marker: PhantomData,
-            };
-            Some((left, right))
-        }
+        let left = Self {
+            ptr: self.ptr,
+            node_idx: left_child_idx,
+            range_start: self.range_start,
+            range_end: mid,
+            combinator: self.combinator,
+            default_value: self.default_value,
+            _marker: PhantomData,
+        };
+        let right = Self {
+            ptr: self.ptr,
+            node_idx: right_child_idx,
+            range_start: mid,
+            range_end: self.range_end,
+            combinator: self.combinator,
+            default_value: self.default_value,
+            _marker: PhantomData,
+        };
+        Some((left, right))
     }
 
     /// Updates the value at `index` within this view's range.
@@ -302,7 +338,7 @@ where
 
         // Pull up
         unsafe {
-            let left_cell = &*self.ptr.add(left_child);
+            let _left_cell = &*self.ptr.add(left_child);
             // We need to read from the cell.
             // BrandedSegmentTreeViewMut grants MUTABLE access.
             // Reading is safe if we have exclusive access.
@@ -352,12 +388,12 @@ mod tests {
             let data = vec![1, 2, 3, 4, 5, 6, 7, 8];
             st.build(&mut token, &data);
 
-            assert_eq!(st.query(&token, 0, 8), 36);
-            assert_eq!(st.query(&token, 0, 4), 10); // 1+2+3+4
-            assert_eq!(st.query(&token, 4, 8), 26); // 5+6+7+8
+            assert_eq!(*st.query(&token, 0, 8), 36);
+            assert_eq!(*st.query(&token, 0, 4), 10); // 1+2+3+4
+            assert_eq!(*st.query(&token, 4, 8), 26); // 5+6+7+8
 
             st.update(&mut token, 0, 10); // 1 -> 10. Sum should increase by 9.
-            assert_eq!(st.query(&token, 0, 8), 45);
+            assert_eq!(*st.query(&token, 0, 8), 45);
         });
     }
 
@@ -372,9 +408,9 @@ mod tests {
             st.update(&mut token, 2, 20);
             st.update(&mut token, 3, 8);
 
-            assert_eq!(st.query(&token, 0, 4), 5);
-            assert_eq!(st.query(&token, 0, 2), 5);
-            assert_eq!(st.query(&token, 2, 4), 8);
+            assert_eq!(*st.query(&token, 0, 4), 5);
+            assert_eq!(*st.query(&token, 0, 2), 5);
+            assert_eq!(*st.query(&token, 2, 4), 8);
         });
     }
 
@@ -388,7 +424,7 @@ mod tests {
             st.update(&mut token, 1, 1);
             st.update(&mut token, 2, 1);
             st.update(&mut token, 3, 1);
-            assert_eq!(st.query(&token, 0, 4), 4);
+            assert_eq!(*st.query(&token, 0, 4), 4);
 
             {
                 let mut view = st.view_mut();
@@ -407,7 +443,7 @@ mod tests {
             st.repair(&mut token);
 
             // Verify
-            assert_eq!(st.query(&token, 0, 4), 10 + 1 + 1 + 10);
+            assert_eq!(*st.query(&token, 0, 4), 10 + 1 + 1 + 10);
         });
     }
 
@@ -417,7 +453,7 @@ mod tests {
             let mut st = BrandedSegmentTree::new(0, |a, b: &i32| a + b, 0);
             st.build(&mut token, &[]);
             st.repair(&mut token);
-            assert_eq!(st.query(&token, 0, 0), 0);
+            assert_eq!(*st.query(&token, 0, 0), 0);
         });
     }
 

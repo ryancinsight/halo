@@ -5,8 +5,9 @@
 //! buffer management and zero-cost token access, avoiding `std::vec::Vec`.
 
 use crate::collections::ZeroCopyOps;
-use crate::{GhostCell, GhostToken};
-use core::mem::{self, MaybeUninit};
+use crate::token::traits::{GhostBorrow, GhostBorrowMut};
+use crate::GhostCell;
+use core::mem;
 use core::ptr::{self, NonNull};
 use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 
@@ -223,7 +224,10 @@ impl<'brand, T> BrandedVecDeque<'brand, T> {
 
     /// Returns a shared reference to the element at `idx`, if in bounds.
     #[inline]
-    pub fn get<'a>(&'a self, token: &'a GhostToken<'brand>, idx: usize) -> Option<&'a T> {
+    pub fn get<'a, Token>(&'a self, token: &'a Token, idx: usize) -> Option<&'a T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if idx >= self.len {
             return None;
         }
@@ -236,11 +240,14 @@ impl<'brand, T> BrandedVecDeque<'brand, T> {
 
     /// Returns an exclusive reference to the element at `idx`, if in bounds.
     #[inline]
-    pub fn get_mut<'a>(
+    pub fn get_mut<'a, Token>(
         &'a self,
-        token: &'a mut GhostToken<'brand>,
+        token: &'a mut Token,
         idx: usize,
-    ) -> Option<&'a mut T> {
+    ) -> Option<&'a mut T>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         if idx >= self.len {
             return None;
         }
@@ -253,13 +260,19 @@ impl<'brand, T> BrandedVecDeque<'brand, T> {
 
     /// Returns a shared reference to the front element.
     #[inline]
-    pub fn front<'a>(&'a self, token: &'a GhostToken<'brand>) -> Option<&'a T> {
+    pub fn front<'a, Token>(&'a self, token: &'a Token) -> Option<&'a T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         self.get(token, 0)
     }
 
     /// Returns a shared reference to the back element.
     #[inline]
-    pub fn back<'a>(&'a self, token: &'a GhostToken<'brand>) -> Option<&'a T> {
+    pub fn back<'a, Token>(&'a self, token: &'a Token) -> Option<&'a T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if self.len == 0 {
             None
         } else {
@@ -268,7 +281,10 @@ impl<'brand, T> BrandedVecDeque<'brand, T> {
     }
 
     /// Exclusive iteration via callback.
-    pub fn for_each_mut(&self, token: &mut GhostToken<'brand>, mut f: impl FnMut(&mut T)) {
+    pub fn for_each_mut<Token>(&self, token: &mut Token, mut f: impl FnMut(&mut T))
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         for i in 0..self.len {
             let actual_idx = (self.head + i) % self.cap;
             unsafe {
@@ -280,7 +296,10 @@ impl<'brand, T> BrandedVecDeque<'brand, T> {
     }
 
     /// Shared iteration via callback.
-    pub fn for_each(&self, token: &GhostToken<'brand>, mut f: impl FnMut(&T)) {
+    pub fn for_each<Token>(&self, token: &Token, mut f: impl FnMut(&T))
+    where
+        Token: GhostBorrow<'brand>,
+    {
         for i in 0..self.len {
             let actual_idx = (self.head + i) % self.cap;
             unsafe {
@@ -292,7 +311,10 @@ impl<'brand, T> BrandedVecDeque<'brand, T> {
     }
 
     /// Returns a pair of slices representing the deque contents.
-    pub fn as_slices<'a>(&'a self, _token: &'a GhostToken<'brand>) -> (&'a [T], &'a [T]) {
+    pub fn as_slices<'a, Token>(&'a self, _token: &'a Token) -> (&'a [T], &'a [T])
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if self.len == 0 {
             return (&[], &[]);
         }
@@ -317,10 +339,13 @@ impl<'brand, T> BrandedVecDeque<'brand, T> {
     }
 
     /// Returns a pair of mutable slices representing the deque contents.
-    pub fn as_mut_slices<'a>(
+    pub fn as_mut_slices<'a, Token>(
         &'a self,
-        _token: &'a mut GhostToken<'brand>,
-    ) -> (&'a mut [T], &'a mut [T]) {
+        _token: &'a mut Token,
+    ) -> (&'a mut [T], &'a mut [T])
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         if self.len == 0 {
             return (&mut [], &mut []);
         }
@@ -343,18 +368,302 @@ impl<'brand, T> BrandedVecDeque<'brand, T> {
     }
 
     /// Iterates over the elements.
-    pub fn iter<'a>(&'a self, token: &'a GhostToken<'brand>) -> impl Iterator<Item = &'a T> + 'a {
+    pub fn iter<'a, Token>(
+        &'a self,
+        token: &'a Token,
+    ) -> impl Iterator<Item = &'a T>
+           + DoubleEndedIterator
+           + std::iter::FusedIterator
+           + use<'a, 'brand, T, Token>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         let (s1, s2) = self.as_slices(token);
         s1.iter().chain(s2.iter())
     }
 
     /// Iterates over the elements (mutable).
-    pub fn iter_mut<'a>(
+    pub fn iter_mut<'a, Token>(
         &'a self,
-        token: &'a mut GhostToken<'brand>,
-    ) -> impl Iterator<Item = &'a mut T> + 'a {
+        token: &'a mut Token,
+    ) -> impl Iterator<Item = &'a mut T>
+           + DoubleEndedIterator
+           + std::iter::FusedIterator
+           + use<'a, 'brand, T, Token>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         let (s1, s2) = self.as_mut_slices(token);
         s1.iter_mut().chain(s2.iter_mut())
+    }
+
+    /// Rotates the deque `k` steps to the left.
+    ///
+    /// This corresponds to `rotate_left` on `slice` or `VecDeque`.
+    /// Elements are shifted such that the element at `k` becomes the first element.
+    ///
+    /// # Panics
+    /// Panics if `k > len`.
+    pub fn rotate_left(&mut self, k: usize) {
+        assert!(k <= self.len, "rotation amount too large");
+        if k == 0 || k == self.len {
+            return;
+        }
+
+        if self.len == self.cap {
+            self.head = (self.head + k) % self.cap;
+        } else {
+            // Physical movement required for non-full deque
+            // We can move k elements from front to back using ptr::copy
+            // effectively moving self[0..k] to self[len..len+k]
+
+            let old_head = self.head;
+            let old_tail = self.tail();
+            let cap = self.cap;
+            let ptr = self.ptr.as_ptr();
+
+            unsafe {
+                // We need to copy k elements from old_head to old_tail.
+                // Since len < cap, the destination (tail) is strictly ahead of source (head)
+                // in the ring buffer logic, so forward copy is safe.
+                // We handle wrapping by breaking into chunks.
+
+                let mut remaining = k;
+                let mut s_idx = old_head;
+                let mut d_idx = old_tail;
+
+                while remaining > 0 {
+                    let s_contig = std::cmp::min(remaining, cap - s_idx);
+                    let d_contig = std::cmp::min(remaining, cap - d_idx);
+                    let chunk_len = std::cmp::min(s_contig, d_contig);
+
+                    ptr::copy(ptr.add(s_idx), ptr.add(d_idx), chunk_len);
+
+                    remaining -= chunk_len;
+                    s_idx = (s_idx + chunk_len) % cap;
+                    d_idx = (d_idx + chunk_len) % cap;
+                }
+            }
+
+            self.head = (self.head + k) % self.cap;
+        }
+    }
+
+    /// Rotates the deque `k` steps to the right.
+    ///
+    /// # Panics
+    /// Panics if `k > len`.
+    pub fn rotate_right(&mut self, k: usize) {
+        assert!(k <= self.len, "rotation amount too large");
+        if k == 0 || k == self.len {
+            return;
+        }
+
+        if self.len == self.cap {
+            self.head = (self.head + self.cap - k) % self.cap;
+        } else {
+            // Physical movement required
+            // Move k elements from back to front
+            // effectively moving self[len-k..len] to self[0..k] (logically -k)
+
+            let cap = self.cap;
+            // tail() points to next *empty* slot, so last element is tail-1
+            let old_tail = self.tail();
+            let old_head = self.head;
+            let ptr = self.ptr.as_ptr();
+
+            unsafe {
+                // We copy backwards to handle potential overlap correctly
+                // Source end: old_tail
+                // Dest end: old_head
+                // Length: k
+
+                let mut remaining = k;
+                let mut s_end = old_tail;
+                let mut d_end = old_head;
+
+                while remaining > 0 {
+                    // Determine max backward contiguous chunk for source and dest
+                    // If end index is 0, it wraps to cap.
+                    // The available backward space is the index itself if > 0, else cap.
+                    let s_back = if s_end == 0 { cap } else { s_end };
+                    let d_back = if d_end == 0 { cap } else { d_end };
+
+                    let chunk_len = std::cmp::min(remaining, std::cmp::min(s_back, d_back));
+
+                    // Calculate start indices for the chunk
+                    let s_start = (s_end + cap - chunk_len) % cap;
+                    let d_start = (d_end + cap - chunk_len) % cap;
+
+                    ptr::copy(ptr.add(s_start), ptr.add(d_start), chunk_len);
+
+                    remaining -= chunk_len;
+                    s_end = s_start;
+                    d_end = d_start;
+                }
+            }
+
+            self.head = (self.head + self.cap - k) % self.cap;
+        }
+    }
+
+    /// Rearranges the internal storage so that the deque contents are contiguous.
+    ///
+    /// Returns a mutable slice to the contiguous contents.
+    /// This may require allocating a new buffer if the deque is wrapped.
+    pub fn make_contiguous(&mut self) -> &mut [GhostCell<'brand, T>] {
+        if self.len == 0 {
+            return &mut [];
+        }
+
+        let ptr = self.ptr.as_ptr();
+        let head = self.head;
+        let tail = self.tail();
+        let cap = self.cap;
+
+        unsafe {
+            if tail <= head {
+                // Wrapped case.
+                // The logical contents are [head..cap] followed by [0..tail].
+                // We want to make them contiguous.
+                // The safest way is to allocate a new buffer and copy the parts in order.
+
+                let head_len = cap - head;
+                let tail_len = tail;
+
+                // Allocate new buffer
+                let new_cap = self.cap;
+                let new_layout = Layout::array::<GhostCell<'brand, T>>(new_cap).unwrap();
+                let new_ptr = alloc(new_layout) as *mut GhostCell<'brand, T>;
+                if new_ptr.is_null() { handle_alloc_error(new_layout); }
+
+                // Copy head part to start of new buffer
+                ptr::copy_nonoverlapping(ptr.add(head), new_ptr, head_len);
+
+                // Copy tail part to follow head part
+                if tail_len > 0 {
+                    ptr::copy_nonoverlapping(ptr, new_ptr.add(head_len), tail_len);
+                }
+
+                // Deallocate old buffer
+                let old_layout = Layout::array::<GhostCell<'brand, T>>(self.cap).unwrap();
+                dealloc(ptr as *mut u8, old_layout);
+
+                // Update pointers
+                self.ptr = NonNull::new_unchecked(new_ptr);
+                self.head = 0;
+            }
+
+            // Now contiguous.
+            std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(self.head), self.len)
+        }
+    }
+}
+
+impl<'brand, T> BrandedVecDeque<'brand, T> {
+    /// Creates a splicing iterator that replaces the specified range in the deque
+    /// with the given `replace_with` iterator and yields the removed items.
+    ///
+    /// `replace_with` does not need to be the same length as the removed range.
+    ///
+    /// # logic
+    /// This method rotates the deque to bring the range to the front, yields elements,
+    /// pushes new elements to the back, and rotates again to restore order.
+    pub fn splice<R, I>(
+        &mut self,
+        range: R,
+        replace_with: I,
+    ) -> Splice<'_, 'brand, T, I::IntoIter>
+    where
+        R: std::ops::RangeBounds<usize>,
+        I: IntoIterator<Item = T>,
+    {
+        let len = self.len();
+        let start = match range.start_bound() {
+            std::ops::Bound::Included(&n) => n,
+            std::ops::Bound::Excluded(&n) => n + 1,
+            std::ops::Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            std::ops::Bound::Included(&n) => n + 1,
+            std::ops::Bound::Excluded(&n) => n,
+            std::ops::Bound::Unbounded => len,
+        };
+
+        let start = std::cmp::min(start, len);
+        let end = std::cmp::min(end, len);
+
+        let count = end.saturating_sub(start);
+        let suffix_len = len - end;
+
+        // Choose rotation strategy to bring the range to the front
+        // Cost 1: start (prefix len)
+        // Cost 2: suffix_len + count
+        if start <= suffix_len + count {
+            self.rotate_left(start);
+        } else {
+            self.rotate_right(suffix_len + count);
+        }
+
+        Splice {
+            deque: self,
+            remaining: count,
+            replacement: replace_with.into_iter(),
+            suffix_len,
+        }
+    }
+}
+
+/// A splicing iterator for `BrandedVecDeque`.
+pub struct Splice<'a, 'brand, T, I>
+where
+    I: Iterator<Item = T>,
+{
+    deque: &'a mut BrandedVecDeque<'brand, T>,
+    remaining: usize,
+    replacement: I,
+    suffix_len: usize,
+}
+
+impl<'a, 'brand, T, I> Iterator for Splice<'a, 'brand, T, I>
+where
+    I: Iterator<Item = T>,
+{
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            self.deque.pop_front().map(GhostCell::into_inner)
+        } else {
+            None
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<'a, 'brand, T, I> ExactSizeIterator for Splice<'a, 'brand, T, I> where I: Iterator<Item = T> {}
+
+impl<'a, 'brand, T, I> Drop for Splice<'a, 'brand, T, I>
+where
+    I: Iterator<Item = T>,
+{
+    fn drop(&mut self) {
+        while self.remaining > 0 {
+            self.remaining -= 1;
+            self.deque.pop_front();
+        }
+
+        for item in self.replacement.by_ref() {
+            self.deque.push_back(item);
+        }
+
+        if self.suffix_len > 0 {
+            self.deque.rotate_left(self.suffix_len);
+        }
     }
 }
 
@@ -378,25 +687,28 @@ impl<'brand, T> Drop for BrandedVecDeque<'brand, T> {
 
 impl<'brand, T> ZeroCopyOps<'brand, T> for BrandedVecDeque<'brand, T> {
     #[inline(always)]
-    fn find_ref<'a, F>(&'a self, token: &'a GhostToken<'brand>, f: F) -> Option<&'a T>
+    fn find_ref<'a, F, Token>(&'a self, token: &'a Token, f: F) -> Option<&'a T>
     where
         F: Fn(&T) -> bool,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).find(|&item| f(item))
     }
 
     #[inline(always)]
-    fn any_ref<F>(&self, token: &GhostToken<'brand>, f: F) -> bool
+    fn any_ref<F, Token>(&self, token: &Token, f: F) -> bool
     where
         F: Fn(&T) -> bool,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).any(|item| f(item))
     }
 
     #[inline(always)]
-    fn all_ref<F>(&self, token: &GhostToken<'brand>, f: F) -> bool
+    fn all_ref<F, Token>(&self, token: &Token, f: F) -> bool
     where
         F: Fn(&T) -> bool,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).all(|item| f(item))
     }
@@ -449,7 +761,7 @@ impl<'brand, T> Extend<T> for BrandedVecDeque<'brand, T> {
 impl<'brand, T> BrandedVecDeque<'brand, T> {
     /// Creates a draining iterator that removes the specified range in the deque
     /// and yields the removed items.
-    pub fn drain<R>(&mut self, range: R) -> std::vec::IntoIter<T>
+    pub fn drain<R>(&mut self, range: R) -> Drain<'_, 'brand, T>
     where
         R: std::ops::RangeBounds<usize>,
     {
@@ -465,27 +777,88 @@ impl<'brand, T> BrandedVecDeque<'brand, T> {
             std::ops::Bound::Unbounded => len,
         };
 
-        if start >= end || start >= len {
-            return Vec::new().into_iter();
-        }
+        let start = std::cmp::min(start, len);
         let end = std::cmp::min(end, len);
+
+        if start >= end {
+            return Drain {
+                deque: self,
+                remaining: 0,
+                cleanup_is_left: false,
+                cleanup_len: 0,
+            };
+        }
+
         let count = end - start;
+        let suffix_len = len - end;
 
-        let mut new_dq = Self::with_capacity(self.cap);
-        let mut drain_items = Vec::with_capacity(count);
+        // Choose rotation strategy to bring the drain range to the front
+        // Cost 1: start (prefix len)
+        // Cost 2: suffix_len + count
+        let (cleanup_is_left, cleanup_len) = if start <= suffix_len + count {
+            // Strategy 1: Rotate prefix to back
+            self.rotate_left(start);
+            // Cleanup: Rotate right start (prefix len)
+            (false, start)
+        } else {
+            // Strategy 2: Rotate suffix+range to front
+            self.rotate_right(suffix_len + count);
+            // Cleanup: Rotate left suffix_len
+            (true, suffix_len)
+        };
 
-        // We can iterate efficiently using index
-        for i in 0..len {
-            let item = self.pop_front().unwrap().into_inner();
-            if i >= start && i < end {
-                drain_items.push(item);
+        Drain {
+            deque: self,
+            remaining: count,
+            cleanup_is_left,
+            cleanup_len,
+        }
+    }
+}
+
+/// A draining iterator for `BrandedVecDeque`.
+pub struct Drain<'a, 'brand, T> {
+    deque: &'a mut BrandedVecDeque<'brand, T>,
+    remaining: usize,
+    cleanup_is_left: bool,
+    cleanup_len: usize,
+}
+
+impl<'a, 'brand, T> Iterator for Drain<'a, 'brand, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        // Always pop from front as we rotated the range to the front
+        self.deque.pop_front().map(GhostCell::into_inner)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<'a, 'brand, T> ExactSizeIterator for Drain<'a, 'brand, T> {}
+
+impl<'a, 'brand, T> Drop for Drain<'a, 'brand, T> {
+    fn drop(&mut self) {
+        // Exhaust remaining
+        while self.remaining > 0 {
+            self.remaining -= 1;
+            self.deque.pop_front();
+        }
+
+        // Cleanup rotation
+        if self.cleanup_len > 0 {
+            if self.cleanup_is_left {
+                self.deque.rotate_left(self.cleanup_len);
             } else {
-                new_dq.push_back(item);
+                self.deque.rotate_right(self.cleanup_len);
             }
         }
-
-        *self = new_dq;
-        drain_items.into_iter()
     }
 }
 
@@ -513,7 +886,7 @@ mod tests {
 
     #[test]
     fn branded_vec_deque_growth() {
-        GhostToken::new(|mut token| {
+        GhostToken::new(|token| {
             let mut dq = BrandedVecDeque::new();
             for i in 0..100 {
                 dq.push_back(i);
@@ -527,7 +900,7 @@ mod tests {
 
     #[test]
     fn branded_vec_deque_wrap_growth() {
-        GhostToken::new(|mut token| {
+        GhostToken::new(|token| {
             let mut dq = BrandedVecDeque::with_capacity(4);
             dq.push_back(1);
             dq.push_back(2);
@@ -557,7 +930,7 @@ mod tests {
 
         let counter = Rc::new(RefCell::new(0));
         {
-            GhostToken::new(|mut _token| {
+            GhostToken::new(|_token| {
                 let mut dq = BrandedVecDeque::new();
                 dq.push_back(Dropper(counter.clone()));
                 dq.push_back(Dropper(counter.clone()));
@@ -570,7 +943,7 @@ mod tests {
 
     #[test]
     fn branded_vec_deque_slices() {
-        GhostToken::new(|mut token| {
+        GhostToken::new(|token| {
             let mut dq = BrandedVecDeque::with_capacity(4);
             dq.push_back(1);
             dq.push_back(2);

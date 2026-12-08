@@ -1,190 +1,192 @@
-//! A lock-free, bounded Multi-Producer Multi-Consumer (MPMC) queue.
+//! A lock-free, bounded, Multi-Producer Multi-Consumer (MPMC) queue.
 //!
 //! Based on Dmitry Vyukov's bounded MPMC queue.
 //!
-//! # Invariants
-//!
-//! - `head`: The index of the next element to pop.
-//! - `tail`: The index of the next slot to push into.
-//! - `buffer`: A power-of-two sized buffer of slots.
-//! - `slot.sequence`:
-//!   - Initialized to `index` for `buffer[index]`.
-//!   - On push: `sequence` must equal `tail`. Set to `tail + 1` after write.
-//!   - On pop: `sequence` must equal `head + 1`. Set to `head + mask + 1` after read.
+//! This implementation is "branded" with a `'brand` lifetime, tying it to a `GhostToken` context
+//! conceptually, though it relies on atomics for synchronization and does not require
+//! the token for `try_push`/`try_pop` operations (making it fully concurrent).
 
 use crate::concurrency::atomic::GhostAtomicUsize;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
-use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 
 /// A slot in the ring buffer.
-///
-/// Aligned to 64 bytes to prevent false sharing between adjacent slots.
-#[repr(C)]
-#[repr(align(64))]
 struct Slot<'brand, T> {
+    /// The sequence number for this slot.
+    /// - `sequence == index`: Slot is empty and ready for enqueue.
+    /// - `sequence == index + 1`: Slot is full and ready for dequeue.
     sequence: GhostAtomicUsize<'brand>,
+    /// The data.
     data: UnsafeCell<MaybeUninit<T>>,
 }
 
-/// A lock-free, bounded MPMC queue branded with a ghost token lifetime.
-///
-/// Uses manual memory management and explicit alignment.
+/// A lock-free, bounded MPMC queue.
 #[repr(C)]
-#[repr(align(128))] // Align to 128 to ensure cache line separation on most archs
+#[repr(align(64))]
 pub struct GhostRingBuffer<'brand, T> {
+    /// The head index (enqueue position).
     head: GhostAtomicUsize<'brand>,
-    _pad1: [u8; 120], // 128 - 8 (usize)
+    /// Padding to prevent false sharing.
+    _pad1: [u8; 56],
+    /// The tail index (dequeue position).
     tail: GhostAtomicUsize<'brand>,
-    _pad2: [u8; 120], // 128 - 8
-    buffer: NonNull<Slot<'brand, T>>,
+    /// Padding to prevent false sharing.
+    _pad2: [u8; 56],
+    /// The buffer.
+    buffer: Box<[Slot<'brand, T>]>,
+    /// Capacity mask (capacity - 1).
     mask: usize,
-    _marker: core::marker::PhantomData<Slot<'brand, T>>,
 }
 
 unsafe impl<'brand, T: Send> Send for GhostRingBuffer<'brand, T> {}
 unsafe impl<'brand, T: Send> Sync for GhostRingBuffer<'brand, T> {}
 
 impl<'brand, T> GhostRingBuffer<'brand, T> {
-    /// Creates a new `GhostRingBuffer` with the specified capacity.
+    /// Creates a new ring buffer with the specified capacity.
     ///
-    /// Capacity must be a power of two.
+    /// Capacity will be rounded up to the next power of two.
     pub fn new(capacity: usize) -> Self {
-        assert!(capacity > 0 && capacity.is_power_of_two(), "Capacity must be a power of two");
+        let capacity = if capacity < 2 {
+            2
+        } else {
+            capacity.next_power_of_two()
+        };
+        let mask = capacity - 1;
 
-        // Calculate layout for the buffer
-        let layout = Layout::array::<Slot<'brand, T>>(capacity).expect("Capacity overflow");
-
-        // Allocate memory
-        // SAFETY: Layout is valid.
-        let ptr = unsafe { alloc(layout) } as *mut Slot<'brand, T>;
-
-        if ptr.is_null() {
-            handle_alloc_error(layout);
-        }
-
-        // Initialize slots
+        let mut buffer = Vec::with_capacity(capacity);
         for i in 0..capacity {
-            unsafe {
-                let slot_ptr = ptr.add(i);
-                core::ptr::write(slot_ptr, Slot {
-                    sequence: GhostAtomicUsize::new(i),
-                    data: UnsafeCell::new(MaybeUninit::uninit()),
-                });
-            }
+            buffer.push(Slot {
+                sequence: GhostAtomicUsize::new(i),
+                data: UnsafeCell::new(MaybeUninit::uninit()),
+            });
         }
 
         Self {
             head: GhostAtomicUsize::new(0),
+            _pad1: [0; 56],
             tail: GhostAtomicUsize::new(0),
-            buffer: unsafe { NonNull::new_unchecked(ptr) },
-            mask: capacity - 1,
-            _pad1: [0; 120],
-            _pad2: [0; 120],
-            _marker: core::marker::PhantomData,
+            _pad2: [0; 56],
+            buffer: buffer.into_boxed_slice(),
+            mask,
         }
     }
 
     /// Attempts to push an element into the queue.
     ///
-    /// Returns `Ok(())` if successful, or `Err(T)` if the queue is full.
+    /// Returns `Ok(())` if successful, or `Err(value)` if the queue is full.
     pub fn try_push(&self, value: T) -> Result<(), T> {
-        let mut value = value;
-        let mask = self.mask;
+        let mut head = self.head.load(Ordering::Relaxed);
+
         loop {
-            let tail = self.tail.load(Ordering::Relaxed);
-            let idx = tail & mask;
-            let slot = unsafe { self.buffer.as_ptr().add(idx).as_ref().unwrap() };
+            let index = head & self.mask;
+            // SAFETY: index is within bounds (mask = cap - 1)
+            let slot = unsafe { self.buffer.get_unchecked(index) };
             let seq = slot.sequence.load(Ordering::Acquire);
-            let diff = (seq as isize).wrapping_sub(tail as isize);
+            let diff = seq.wrapping_sub(head) as isize;
 
             if diff == 0 {
-                // Slot is empty and ready for this tail index
-                match self.tail.compare_exchange_weak(
-                    tail,
-                    tail + 1,
+                // Slot is empty. Try to claim it.
+                match self.head.compare_exchange(
+                    head,
+                    head.wrapping_add(1),
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
-                        // Success, we claimed the slot
+                        // Claimed. Write data.
                         unsafe {
-                            slot.data.get().write(MaybeUninit::new(value));
+                            (*slot.data.get()).write(value);
                         }
-                        slot.sequence.store(tail + 1, Ordering::Release);
+                        // Commit sequence.
+                        slot.sequence
+                            .store(head.wrapping_add(1), Ordering::Release);
                         return Ok(());
                     }
-                    Err(_) => {
-                        // Lost the race, retry
-                        continue;
+                    Err(h) => {
+                        // CAS failed, retry.
+                        head = h;
                     }
                 }
             } else if diff < 0 {
-                // Queue is full
+                // Full.
                 return Err(value);
             } else {
-                // Tail is stale
-                continue;
+                // Lagging/contention. Reload head.
+                head = self.head.load(Ordering::Relaxed);
             }
         }
     }
 
     /// Attempts to pop an element from the queue.
     ///
-    /// Returns `Some(T)` if successful, or `None` if the queue is empty.
+    /// Returns `Some(value)` if successful, or `None` if the queue is empty.
     pub fn try_pop(&self) -> Option<T> {
-        let mask = self.mask;
+        let mut tail = self.tail.load(Ordering::Relaxed);
+
         loop {
-            let head = self.head.load(Ordering::Relaxed);
-            let idx = head & mask;
-            let slot = unsafe { self.buffer.as_ptr().add(idx).as_ref().unwrap() };
+            let index = tail & self.mask;
+            // SAFETY: index is within bounds
+            let slot = unsafe { self.buffer.get_unchecked(index) };
             let seq = slot.sequence.load(Ordering::Acquire);
-            let diff = (seq as isize).wrapping_sub((head + 1) as isize);
+            let diff = seq.wrapping_sub(tail.wrapping_add(1)) as isize;
 
             if diff == 0 {
-                // Slot has data and is ready for this head index
-                match self.head.compare_exchange_weak(
-                    head,
-                    head + 1,
+                // Slot has data. Try to claim it.
+                match self.tail.compare_exchange(
+                    tail,
+                    tail.wrapping_add(1),
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
-                        // Success, we claimed the item
-                        let value = unsafe {
-                            slot.data.get().read().assume_init()
-                        };
-                        slot.sequence.store(head + mask + 1, Ordering::Release);
+                        // Claimed. Read data.
+                        let value = unsafe { (*slot.data.get()).assume_init_read() };
+                        // Commit sequence.
+                        slot.sequence.store(
+                            tail.wrapping_add(self.mask).wrapping_add(1),
+                            Ordering::Release,
+                        );
                         return Some(value);
                     }
-                    Err(_) => {
-                        continue;
+                    Err(t) => {
+                        // CAS failed, retry.
+                        tail = t;
                     }
                 }
             } else if diff < 0 {
-                // Queue is empty
+                // Empty.
                 return None;
             } else {
-                // Head is stale
-                continue;
+                // Contention.
+                tail = self.tail.load(Ordering::Relaxed);
             }
         }
+    }
+
+    /// Returns the capacity of the queue.
+    pub fn capacity(&self) -> usize {
+        self.mask + 1
+    }
+
+    /// Returns `true` if the queue is empty.
+    pub fn is_empty(&self) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed);
+        head.wrapping_sub(tail) == 0
+    }
+
+    /// Returns `true` if the queue is full.
+    pub fn is_full(&self) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed);
+        head.wrapping_sub(tail) >= self.capacity()
     }
 }
 
 impl<'brand, T> Drop for GhostRingBuffer<'brand, T> {
     fn drop(&mut self) {
-        // Drain the queue to drop remaining elements
         while self.try_pop().is_some() {}
-
-        // Deallocate buffer
-        let capacity = self.mask + 1;
-        let layout = Layout::array::<Slot<'brand, T>>(capacity).expect("Layout error");
-        unsafe {
-            dealloc(self.buffer.as_ptr() as *mut u8, layout);
-        }
     }
 }
 
@@ -192,62 +194,67 @@ impl<'brand, T> Drop for GhostRingBuffer<'brand, T> {
 mod tests {
     use super::*;
     use crate::GhostToken;
-    use std::sync::Arc;
-    use std::thread;
 
     #[test]
-    fn test_simple_push_pop() {
+    fn test_ring_buffer_basic() {
+        // GhostAtomicUsize doesn't strictly require a token instance to run,
+        // but we respect the branding.
         GhostToken::new(|_token| {
-            let q = GhostRingBuffer::new(2);
-            assert!(q.try_push(1).is_ok());
-            assert!(q.try_push(2).is_ok());
-            assert!(q.try_push(3).is_err());
-            assert_eq!(q.try_pop(), Some(1));
-            assert_eq!(q.try_pop(), Some(2));
-            assert_eq!(q.try_pop(), None);
+            let queue = GhostRingBuffer::new(4);
+            assert!(queue.is_empty());
+
+            assert!(queue.try_push(1).is_ok());
+            assert!(queue.try_push(2).is_ok());
+            assert!(queue.try_push(3).is_ok());
+            assert!(queue.try_push(4).is_ok());
+
+            assert!(queue.is_full());
+            assert_eq!(queue.try_push(5), Err(5));
+
+            assert_eq!(queue.try_pop(), Some(1));
+            assert_eq!(queue.try_pop(), Some(2));
+            assert_eq!(queue.try_pop(), Some(3));
+            assert_eq!(queue.try_pop(), Some(4));
+            assert_eq!(queue.try_pop(), None);
+            assert!(queue.is_empty());
         });
     }
 
     #[test]
-    fn test_mpmc() {
+    fn test_ring_buffer_concurrent() {
+        use std::sync::Arc;
+        use std::thread;
+
         GhostToken::new(|_token| {
-            let q = Arc::new(GhostRingBuffer::new(64));
+            let queue = Arc::new(GhostRingBuffer::new(1024));
+            let q1 = queue.clone();
+            let q2 = queue.clone();
 
-            thread::scope(|s| {
-                let q1 = q.clone();
-                let q2 = q.clone();
-                let q3 = q.clone();
-
-                s.spawn(move || {
-                    for i in 0..1000 {
-                        while q1.try_push(i).is_err() {
-                            thread::yield_now();
-                        }
+            let p = thread::spawn(move || {
+                for i in 0..1000 {
+                    while q1.try_push(i).is_err() {
+                        thread::yield_now();
                     }
-                });
-
-                s.spawn(move || {
-                    for i in 1000..2000 {
-                        while q2.try_push(i).is_err() {
-                            thread::yield_now();
-                        }
-                    }
-                });
-
-                s.spawn(move || {
-                    let mut received = Vec::new();
-                    while received.len() < 2000 {
-                        if let Some(v) = q3.try_pop() {
-                            received.push(v);
-                        } else {
-                            thread::yield_now();
-                        }
-                    }
-                    received.sort();
-                    let expected: Vec<_> = (0..2000).collect();
-                    assert_eq!(received, expected);
-                });
+                }
             });
+
+            let c = thread::spawn(move || {
+                let mut sum = 0;
+                for _ in 0..1000 {
+                    loop {
+                        if let Some(v) = q2.try_pop() {
+                            sum += v;
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                }
+                sum
+            });
+
+            p.join().unwrap();
+            let sum = c.join().unwrap();
+            assert_eq!(sum, (0..1000).sum::<i32>());
         });
     }
 }

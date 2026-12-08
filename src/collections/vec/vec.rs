@@ -14,8 +14,9 @@
 //!
 //! This is exactly the separation of *permissions* (token) from *data* (cells).
 
-use crate::{GhostCell, GhostToken};
-use core::slice;
+use crate::GhostCell;
+use crate::token::traits::{GhostBorrow, GhostBorrowMut};
+use std::mem::MaybeUninit;
 
 /// Compile-time assertion types for const generics bounds checking
 pub struct Assert<const COND: bool>;
@@ -43,7 +44,7 @@ pub struct BrandedVec<'brand, T> {
 #[repr(C, align(64))] // Cache line alignment for SIMD operations
 pub struct BrandedArray<'brand, T, const CAPACITY: usize> {
     /// The actual storage array - aligned for optimal access
-    inner: [GhostCell<'brand, T>; CAPACITY],
+    inner: [MaybeUninit<GhostCell<'brand, T>>; CAPACITY],
     /// Current length (tracked at runtime for safety)
     len: usize,
 }
@@ -119,28 +120,75 @@ impl<'brand, T> BrandedVec<'brand, T> {
         self.inner.clear();
     }
 
+    /// Shortens the vector, keeping the first `len` elements and dropping
+    /// the rest.
+    ///
+    /// If `len` is greater than the vector's current length, this has no
+    /// effect.
+    pub fn truncate(&mut self, len: usize) {
+        self.inner.truncate(len);
+    }
+
+    /// Shrinks the capacity of the vector as much as possible.
+    ///
+    /// It will drop down as close as possible to the length but the allocator
+    /// may still inform the vector that there is space for a few more elements.
+    pub fn shrink_to_fit(&mut self) {
+        self.inner.shrink_to_fit();
+    }
+
+    /// Resizes the `BrandedVec` in-place so that `len` is equal to `new_len`.
+    ///
+    /// If `new_len` is greater than `len`, the `BrandedVec` is extended by the
+    /// difference, with each additional slot filled with the result of
+    /// calling the closure `f`. The closure is called once for each
+    /// element created.
+    ///
+    /// If `new_len` is less than `len`, the `BrandedVec` is simply truncated.
+    pub fn resize_with<F>(&mut self, new_len: usize, mut f: F)
+    where
+        F: FnMut() -> T,
+    {
+        self.inner.resize_with(new_len, || GhostCell::new(f()));
+    }
+
     /// Retains only the elements specified by the predicate.
-    pub fn retain<F>(&mut self, token: &mut GhostToken<'brand>, mut f: F)
+    pub fn retain<F, Token>(&mut self, token: &mut Token, mut f: F)
     where
         F: FnMut(&mut T) -> bool,
+        Token: crate::token::traits::GhostBorrowMut<'brand>,
     {
         self.inner.retain(|c| f(c.borrow_mut(token)));
     }
 
     /// Returns a token-gated shared reference to element `idx`, if in bounds.
     #[inline(always)]
-    pub fn get<'a>(&'a self, token: &'a GhostToken<'brand>, idx: usize) -> Option<&'a T> {
-        self.inner.get(idx).map(|c| c.borrow(token))
+    pub fn get<'a, Token>(&'a self, token: &'a Token, idx: usize) -> Option<&'a T>
+    where
+        Token: crate::token::traits::GhostBorrow<'brand>,
+    {
+        if idx < self.inner.len() {
+            unsafe { Some(self.inner.get_unchecked(idx).borrow(token)) }
+        } else {
+            None
+        }
     }
 
     /// Returns a token-gated exclusive reference to element `idx`, if in bounds.
     #[inline(always)]
-    pub fn get_mut<'a>(
+    pub fn get_mut<'a, Token>(
         &'a self,
-        token: &'a mut GhostToken<'brand>,
+        token: &'a mut Token,
         idx: usize,
-    ) -> Option<&'a mut T> {
-        self.inner.get(idx).map(|c| c.borrow_mut(token))
+    ) -> Option<&'a mut T>
+    where
+        Token: crate::token::traits::GhostBorrowMut<'brand>,
+    {
+        if idx < self.inner.len() {
+            unsafe { Some(self.inner.get_unchecked(idx).borrow_mut(token)) }
+        } else {
+            None
+        }
     }
 
     /// Returns a token-gated shared reference to element `idx` without bounds checking.
@@ -148,7 +196,10 @@ impl<'brand, T> BrandedVec<'brand, T> {
     /// # Safety
     /// Caller must ensure `idx < self.len()`.
     #[inline(always)]
-    pub unsafe fn get_unchecked<'a>(&'a self, token: &'a GhostToken<'brand>, idx: usize) -> &'a T {
+    pub unsafe fn get_unchecked<'a, Token>(&'a self, token: &'a Token, idx: usize) -> &'a T
+    where
+        Token: GhostBorrow<'brand>,
+    {
         self.inner.get_unchecked(idx).borrow(token)
     }
 
@@ -157,11 +208,14 @@ impl<'brand, T> BrandedVec<'brand, T> {
     /// # Safety
     /// Caller must ensure `idx < self.len()`.
     #[inline(always)]
-    pub unsafe fn get_unchecked_mut<'a>(
+    pub unsafe fn get_unchecked_mut<'a, Token>(
         &'a self,
-        token: &'a mut GhostToken<'brand>,
+        token: &'a mut Token,
         idx: usize,
-    ) -> &'a mut T {
+    ) -> &'a mut T
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         self.inner.get_unchecked(idx).borrow_mut(token)
     }
 
@@ -170,7 +224,10 @@ impl<'brand, T> BrandedVec<'brand, T> {
     /// # Panics
     /// Panics if `idx` is out of bounds.
     #[inline(always)]
-    pub fn borrow<'a>(&'a self, token: &'a GhostToken<'brand>, idx: usize) -> &'a T {
+    pub fn borrow<'a, Token>(&'a self, token: &'a Token, idx: usize) -> &'a T
+    where
+        Token: GhostBorrow<'brand>,
+    {
         self.get(token, idx).expect("index out of bounds")
     }
 
@@ -179,7 +236,10 @@ impl<'brand, T> BrandedVec<'brand, T> {
     /// # Panics
     /// Panics if `idx` is out of bounds.
     #[inline(always)]
-    pub fn borrow_mut<'a>(&'a self, token: &'a mut GhostToken<'brand>, idx: usize) -> &'a mut T {
+    pub fn borrow_mut<'a, Token>(&'a self, token: &'a mut Token, idx: usize) -> &'a mut T
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         self.get_mut(token, idx).expect("index out of bounds")
     }
 
@@ -213,7 +273,10 @@ impl<'brand, T> BrandedVec<'brand, T> {
     /// 2. `UnsafeCell<T>` has the same memory layout as `T`.
     /// 3. The token guarantees we have access permission.
     #[inline(always)]
-    pub fn as_slice<'a>(&'a self, _token: &'a GhostToken<'brand>) -> &'a [T] {
+    pub fn as_slice<'a, Token>(&'a self, _token: &'a Token) -> &'a [T]
+    where
+        Token: GhostBorrow<'brand>,
+    {
         // SAFETY: We have shared token access, so reading T is safe.
         // We obtain a pointer to elements and create a slice.
         unsafe {
@@ -234,7 +297,10 @@ impl<'brand, T> BrandedVec<'brand, T> {
     /// 3. We hold `&self`, guaranteeing the vector buffer remains valid (no reallocation).
     /// 4. The returned lifetime is tied to `&mut GhostToken`, ensuring exclusivity is maintained.
     #[inline(always)]
-    pub fn as_mut_slice<'a>(&'a self, _token: &'a mut GhostToken<'brand>) -> &'a mut [T] {
+    pub fn as_mut_slice<'a, Token>(&'a self, _token: &'a mut Token) -> &'a mut [T]
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         unsafe {
             let ptr = self.inner.as_ptr() as *mut T;
             std::slice::from_raw_parts_mut(ptr, self.inner.len())
@@ -265,7 +331,17 @@ impl<'brand, T> BrandedVec<'brand, T> {
     /// Returns direct references to elements without indirection.
     ///
     /// Optimized to use slice iterator, bypassing per-element `GhostCell` borrowing overhead.
-    pub fn iter<'a>(&'a self, token: &'a GhostToken<'brand>) -> slice::Iter<'a, T> {
+    pub fn iter<'a, Token>(
+        &'a self,
+        token: &'a Token,
+    ) -> impl Iterator<Item = &'a T>
+           + ExactSizeIterator
+           + DoubleEndedIterator
+           + std::iter::FusedIterator
+           + use<'a, 'brand, T, Token>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         self.as_slice(token).iter()
     }
 
@@ -274,7 +350,10 @@ impl<'brand, T> BrandedVec<'brand, T> {
     /// This is the canonical safe pattern for *sequential* exclusive iteration:
     /// each `&mut T` is scoped to one callback invocation, which preserves the
     /// token linearity invariant without requiring an `Iterator<Item = &mut T>`.
-    pub fn for_each_mut(&self, token: &mut GhostToken<'brand>, mut f: impl FnMut(&mut T)) {
+    pub fn for_each_mut<Token>(&self, token: &mut Token, mut f: impl FnMut(&mut T))
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         self.inner.iter().for_each(|cell| {
             f(cell.borrow_mut(token));
         });
@@ -291,81 +370,90 @@ impl<'brand, T> BrandedVec<'brand, T> {
 
     /// Zero-copy filter with fused iterator operations.
     /// Returns an iterator that yields references to elements matching the predicate.
-    pub fn filter_ref<'a, F>(
+    pub fn filter_ref<'a, F, Token>(
         &'a self,
-        token: &'a GhostToken<'brand>,
+        token: &'a Token,
         f: F,
-    ) -> impl Iterator<Item = &'a T> + 'a
+    ) -> impl Iterator<Item = &'a T> + 'a + use<'a, 'brand, F, Token, T>
     where
         F: Fn(&T) -> bool + 'a,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).filter(move |item| f(*item))
     }
 
     /// Zero-copy find operation - returns reference without copying.
     #[inline(always)]
-    pub fn find_ref<'a, F>(&'a self, token: &'a GhostToken<'brand>, f: F) -> Option<&'a T>
+    pub fn find_ref<'a, F, Token>(&'a self, token: &'a Token, f: F) -> Option<&'a T>
     where
         F: Fn(&T) -> bool,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).find(move |item| f(item))
     }
 
     /// Zero-copy position finder with fused operations.
     #[inline(always)]
-    pub fn position_ref<F>(&self, token: &GhostToken<'brand>, f: F) -> Option<usize>
+    pub fn position_ref<F, Token>(&self, token: &Token, f: F) -> Option<usize>
     where
         F: Fn(&T) -> bool,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).position(move |item| f(item))
     }
 
     /// Zero-cost fold operation with iterator fusion.
-    pub fn fold_ref<B, F>(&self, token: &GhostToken<'brand>, init: B, f: F) -> B
+    pub fn fold_ref<B, F, Token>(&self, token: &Token, init: B, f: F) -> B
     where
         F: FnMut(B, &T) -> B,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).fold(init, f)
     }
 
     /// Zero-cost any/all operations with short-circuiting.
     #[inline(always)]
-    pub fn any_ref<F>(&self, token: &GhostToken<'brand>, f: F) -> bool
+    pub fn any_ref<F, Token>(&self, token: &Token, f: F) -> bool
     where
         F: Fn(&T) -> bool,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).any(move |item| f(item))
     }
 
     #[inline(always)]
-    pub fn all_ref<F>(&self, token: &GhostToken<'brand>, f: F) -> bool
+    pub fn all_ref<F, Token>(&self, token: &Token, f: F) -> bool
     where
         F: Fn(&T) -> bool,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).all(move |item| f(item))
     }
 
     /// Zero-cost count operation.
     #[inline(always)]
-    pub fn count_ref<F>(&self, token: &GhostToken<'brand>, f: F) -> usize
+    pub fn count_ref<F, Token>(&self, token: &Token, f: F) -> usize
     where
         F: Fn(&T) -> bool,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).filter(move |item| f(item)).count()
     }
 
     /// Zero-cost min_by operation with custom comparator.
-    pub fn min_by_ref<'a, F>(&'a self, token: &'a GhostToken<'brand>, f: F) -> Option<&'a T>
+    pub fn min_by_ref<'a, F, Token>(&'a self, token: &'a Token, f: F) -> Option<&'a T>
     where
         F: Fn(&T, &T) -> std::cmp::Ordering,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).min_by(|a, b| f(a, b))
     }
 
     /// Zero-cost max_by operation with custom comparator.
-    pub fn max_by_ref<'a, F>(&'a self, token: &'a GhostToken<'brand>, f: F) -> Option<&'a T>
+    pub fn max_by_ref<'a, F, Token>(&'a self, token: &'a Token, f: F) -> Option<&'a T>
     where
         F: Fn(&T, &T) -> std::cmp::Ordering,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).max_by(|a, b| f(a, b))
     }
@@ -377,6 +465,24 @@ impl<'brand, T> BrandedVec<'brand, T> {
         R: std::ops::RangeBounds<usize>,
     {
         self.inner.drain(range).map(GhostCell::into_inner)
+    }
+
+    /// Clones the branded vector using the token to access elements.
+    ///
+    /// This enables deep copying of the vector's contents when T is Clone.
+    /// This is necessary because `BrandedVec` cannot implement `Clone` directly
+    /// as it requires a token to read the elements.
+    pub fn clone_with_token<Token>(&self, token: &Token) -> Self
+    where
+        T: Clone,
+        Token: GhostBorrow<'brand>,
+    {
+        let new_inner = self
+            .inner
+            .iter()
+            .map(|cell| GhostCell::new(cell.borrow(token).clone()))
+            .collect();
+        BrandedVec { inner: new_inner }
     }
 }
 
@@ -394,25 +500,28 @@ impl<'brand, T> crate::collections::BrandedCollection<'brand> for BrandedVec<'br
 
 impl<'brand, T> crate::collections::ZeroCopyOps<'brand, T> for BrandedVec<'brand, T> {
     #[inline(always)]
-    fn find_ref<'a, F>(&'a self, token: &'a GhostToken<'brand>, f: F) -> Option<&'a T>
+    fn find_ref<'a, F, Token>(&'a self, token: &'a Token, f: F) -> Option<&'a T>
     where
         F: Fn(&T) -> bool,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).find(move |item| f(item))
     }
 
     #[inline(always)]
-    fn any_ref<F>(&self, token: &GhostToken<'brand>, f: F) -> bool
+    fn any_ref<F, Token>(&self, token: &Token, f: F) -> bool
     where
         F: Fn(&T) -> bool,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).any(move |item| f(item))
     }
 
     #[inline(always)]
-    fn all_ref<F>(&self, token: &GhostToken<'brand>, f: F) -> bool
+    fn all_ref<F, Token>(&self, token: &Token, f: F) -> bool
     where
         F: Fn(&T) -> bool,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).all(move |item| f(item))
     }
@@ -451,16 +560,11 @@ impl<'brand, T> Extend<T> for BrandedVec<'brand, T> {
 impl<'brand, T, const CAPACITY: usize> BrandedArray<'brand, T, CAPACITY> {
     /// Creates a new empty array.
     ///
-    /// All elements are initialized with their `Default` value.
-    ///
-    /// # Panics
-    /// Panics if `T` does not implement `Default`.
-    pub fn new() -> Self
-    where
-        T: Default,
-    {
+    /// Elements are lazily initialized.
+    pub fn new() -> Self {
         Self {
-            inner: core::array::from_fn(|_| GhostCell::new(T::default())),
+            // Safety: Array of MaybeUninit is always initialized
+            inner: unsafe { MaybeUninit::uninit().assume_init() },
             len: 0,
         }
     }
@@ -472,7 +576,6 @@ impl<'brand, T, const CAPACITY: usize> BrandedArray<'brand, T, CAPACITY> {
     pub fn from_iter<I>(iter: I) -> Self
     where
         I: IntoIterator<Item = T>,
-        T: Default,
     {
         let mut array = Self::new();
         iter.into_iter().for_each(|item| array.push(item));
@@ -482,12 +585,16 @@ impl<'brand, T, const CAPACITY: usize> BrandedArray<'brand, T, CAPACITY> {
     /// Compile-time bounds-checked get operation.
     /// Uses const generics to ensure bounds checking at compile time where possible.
     #[inline(always)]
-    pub fn get_const<'a, const IDX: usize>(
+    pub fn get_const<'a, const IDX: usize, Token>(
         &'a self,
-        token: &'a GhostToken<'brand>,
-    ) -> Option<&'a T> {
+        token: &'a Token,
+    ) -> Option<&'a T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if IDX < self.len && IDX < CAPACITY {
-            Some(self.inner[IDX].borrow(token))
+            // Safety: We verified IDX < len, so the element is initialized
+            Some(unsafe { self.inner[IDX].assume_init_ref() }.borrow(token))
         } else {
             None
         }
@@ -495,14 +602,17 @@ impl<'brand, T, const CAPACITY: usize> BrandedArray<'brand, T, CAPACITY> {
 
     /// SIMD-friendly iteration with compile-time bounds.
     /// This method is optimized for SIMD operations on fixed-size arrays.
-    pub fn iter_simd<'a>(
+    pub fn iter_simd<'a, Token>(
         &'a self,
-        token: &'a GhostToken<'brand>,
-    ) -> impl Iterator<Item = &'a T> + 'a + use<'a, 'brand, T, CAPACITY> {
+        token: &'a Token,
+    ) -> impl Iterator<Item = &'a T> + 'a + use<'a, 'brand, T, CAPACITY, Token>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         self.inner
             .iter()
             .take(self.len)
-            .map(|cell| cell.borrow(token))
+            .map(|cell| unsafe { cell.assume_init_ref() }.borrow(token))
     }
 
     /// Returns the current number of elements in the array.
@@ -535,59 +645,56 @@ impl<'brand, T, const CAPACITY: usize> BrandedArray<'brand, T, CAPACITY> {
     /// Panics if the array is already at capacity.
     pub fn push(&mut self, value: T) {
         assert!(self.len < CAPACITY, "BrandedArray is at capacity");
-        self.inner[self.len] = GhostCell::new(value);
+        self.inner[self.len].write(GhostCell::new(value));
         self.len += 1;
     }
 
     /// Pops the last element from the array.
-    ///
-    /// This method requires `T: Default` because we need to leave a valid value in the array.
-    pub fn pop(&mut self) -> Option<T>
-    where
-        T: Default,
-    {
+    pub fn pop(&mut self) -> Option<T> {
         if self.len == 0 {
             None
         } else {
             self.len -= 1;
-            // Use replace to avoid moving out of array
-            let replacement = GhostCell::new(T::default());
-            Some(core::mem::replace(&mut self.inner[self.len], replacement).into_inner())
+            // Safety: We just checked len > 0, so inner[len] was initialized.
+            // We are reducing len, so this element is now effectively removed.
+            unsafe { Some(self.inner[self.len].assume_init_read().into_inner()) }
         }
     }
 
     /// Clears the array, dropping all elements.
-    ///
-    /// This method requires `T: Default` because we need to leave valid values in the array.
-    pub fn clear(&mut self)
-    where
-        T: Default,
-    {
-        // Drop elements in reverse order for safety
+    pub fn clear(&mut self) {
         while self.len > 0 {
             self.len -= 1;
-            // GhostCell will handle dropping the inner value
-            let _ = core::mem::replace(&mut self.inner[self.len], GhostCell::new(T::default()));
+            // Safety: We are dropping elements that were initialized.
+            unsafe { self.inner[self.len].assume_init_drop() };
         }
     }
 
     /// Returns a token-gated shared reference to element `idx`, if in bounds.
-    pub fn get<'a>(&'a self, token: &'a GhostToken<'brand>, idx: usize) -> Option<&'a T> {
+    pub fn get<'a, Token>(&'a self, token: &'a Token, idx: usize) -> Option<&'a T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if idx < self.len {
-            Some(self.inner[idx].borrow(token))
+            // Safety: idx < len ensures initialization
+            Some(unsafe { self.inner[idx].assume_init_ref() }.borrow(token))
         } else {
             None
         }
     }
 
     /// Returns a token-gated exclusive reference to element `idx`, if in bounds.
-    pub fn get_mut<'a>(
+    pub fn get_mut<'a, Token>(
         &'a self,
-        token: &'a mut GhostToken<'brand>,
+        token: &'a mut Token,
         idx: usize,
-    ) -> Option<&'a mut T> {
+    ) -> Option<&'a mut T>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         if idx < self.len {
-            Some(self.inner[idx].borrow_mut(token))
+            // Safety: idx < len ensures initialization
+            Some(unsafe { self.inner[idx].assume_init_ref() }.borrow_mut(token))
         } else {
             None
         }
@@ -598,14 +705,17 @@ impl<'brand, T, const CAPACITY: usize> BrandedArray<'brand, T, CAPACITY> {
     /// # Panics
     /// Panics if `idx` is out of bounds.
     #[inline(always)]
-    pub fn borrow<'a>(&'a self, token: &'a GhostToken<'brand>, idx: usize) -> &'a T {
+    pub fn borrow<'a, Token>(&'a self, token: &'a Token, idx: usize) -> &'a T
+    where
+        Token: GhostBorrow<'brand>,
+    {
         assert!(
             idx < self.len,
             "index {} out of bounds for BrandedArray of len {}",
             idx,
             self.len
         );
-        self.inner[idx].borrow(token)
+        unsafe { self.inner[idx].assume_init_ref() }.borrow(token)
     }
 
     /// Returns a token-gated exclusive reference to element `idx`.
@@ -613,20 +723,27 @@ impl<'brand, T, const CAPACITY: usize> BrandedArray<'brand, T, CAPACITY> {
     /// # Panics
     /// Panics if `idx` is out of bounds.
     #[inline(always)]
-    pub fn borrow_mut<'a>(&'a self, token: &'a mut GhostToken<'brand>, idx: usize) -> &'a mut T {
+    pub fn borrow_mut<'a, Token>(&'a self, token: &'a mut Token, idx: usize) -> &'a mut T
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         assert!(
             idx < self.len,
             "index {} out of bounds for BrandedArray of len {}",
             idx,
             self.len
         );
-        self.inner[idx].borrow_mut(token)
+        unsafe { self.inner[idx].assume_init_ref() }.borrow_mut(token)
     }
 
     /// Returns a slice of the underlying elements.
     #[inline(always)]
-    pub fn as_slice<'a>(&'a self, _token: &'a GhostToken<'brand>) -> &'a [T] {
+    pub fn as_slice<'a, Token>(&'a self, _token: &'a Token) -> &'a [T]
+    where
+        Token: GhostBorrow<'brand>,
+    {
         unsafe {
+            // Cast *const MaybeUninit<GhostCell<T>> to *const T is valid because layouts match
             let ptr = self.inner.as_ptr() as *const T;
             std::slice::from_raw_parts(ptr, self.len)
         }
@@ -634,35 +751,48 @@ impl<'brand, T, const CAPACITY: usize> BrandedArray<'brand, T, CAPACITY> {
 
     /// Returns a mutable slice of the underlying elements.
     #[inline(always)]
-    pub fn as_mut_slice<'a>(&'a self, _token: &'a mut GhostToken<'brand>) -> &'a mut [T] {
+    pub fn as_mut_slice<'a, Token>(&'a self, _token: &'a mut Token) -> &'a mut [T]
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         unsafe {
+            // Cast *const MaybeUninit<GhostCell<T>> to *mut T is valid because layouts match
+            // We have exclusive access to the token, which grants exclusive access to the cells
             let ptr = self.inner.as_ptr() as *mut T;
             std::slice::from_raw_parts_mut(ptr, self.len)
         }
     }
 
     /// Iterates over all elements by shared reference.
-    pub fn iter<'a>(
+    pub fn iter<'a, Token>(
         &'a self,
-        token: &'a GhostToken<'brand>,
-    ) -> impl Iterator<Item = &'a T> + 'a + use<'a, 'brand, T, CAPACITY> {
-        self.inner[..self.len].iter().map(|cell| cell.borrow(token))
+        token: &'a Token,
+    ) -> impl Iterator<Item = &'a T> + 'a + use<'a, 'brand, T, CAPACITY, Token>
+    where
+        Token: GhostBorrow<'brand>,
+    {
+        self.inner[..self.len]
+            .iter()
+            .map(move |cell| unsafe { cell.assume_init_ref() }.borrow(token))
     }
 
     /// Applies `f` to each element by exclusive reference.
     ///
     /// This is the canonical safe pattern for *sequential* exclusive iteration:
     /// each `&mut T` is scoped to one callback invocation, preserving token linearity.
-    pub fn for_each_mut(&self, token: &mut GhostToken<'brand>, mut f: impl FnMut(&mut T)) {
+    pub fn for_each_mut<Token>(&self, token: &mut Token, mut f: impl FnMut(&mut T))
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         self.inner[..self.len].iter().for_each(|cell| {
-            f(cell.borrow_mut(token));
+            f(unsafe { cell.assume_init_ref() }.borrow_mut(token));
         });
     }
 
     /// Returns the underlying array as a slice of cells.
     ///
     /// This is useful for advanced operations that need direct cell access.
-    pub fn as_cells(&self) -> &[GhostCell<'brand, T>; CAPACITY] {
+    pub fn as_cells(&self) -> &[MaybeUninit<GhostCell<'brand, T>>; CAPACITY] {
         &self.inner
     }
 
@@ -670,12 +800,18 @@ impl<'brand, T, const CAPACITY: usize> BrandedArray<'brand, T, CAPACITY> {
     ///
     /// # Safety
     /// This bypasses the token system. Use with extreme caution.
-    pub fn as_cells_mut(&mut self) -> &mut [GhostCell<'brand, T>; CAPACITY] {
+    pub fn as_cells_mut(&mut self) -> &mut [MaybeUninit<GhostCell<'brand, T>>; CAPACITY] {
         &mut self.inner
     }
 }
 
-impl<'brand, T: Default, const CAPACITY: usize> Default for BrandedArray<'brand, T, CAPACITY> {
+impl<'brand, T, const CAPACITY: usize> Drop for BrandedArray<'brand, T, CAPACITY> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl<'brand, T, const CAPACITY: usize> Default for BrandedArray<'brand, T, CAPACITY> {
     fn default() -> Self {
         Self::new()
     }
@@ -812,7 +948,7 @@ mod tests {
             }
 
             let sum: i32 = v.iter(&token).copied().sum();
-            assert_eq!(sum, (0..10).sum());
+            assert_eq!(sum, (0..10).sum::<i32>());
 
             v.for_each_mut(&mut token, |x| *x *= 2);
             let doubled: Vec<i32> = v.iter(&token).copied().collect();
@@ -934,6 +1070,44 @@ mod tests {
 
             arr.as_mut_slice(&mut token)[0] = 30;
             assert_eq!(arr.as_slice(&token), &[30, 20]);
+        });
+    }
+
+    #[test]
+    fn branded_array_pop_no_default() {
+        struct NoDefault {
+            val: i32,
+        }
+        GhostToken::new(|mut token| {
+            let mut arr: BrandedArray<'_, NoDefault, 4> = BrandedArray::new();
+            arr.push(NoDefault { val: 1 });
+
+            // This should compile and run without needing T: Default
+            let popped = arr.pop();
+            assert!(popped.is_some());
+            assert_eq!(popped.unwrap().val, 1);
+            assert_eq!(arr.len(), 0);
+        });
+    }
+
+    #[test]
+    fn branded_vec_clone_with_token() {
+        GhostToken::new(|mut token| {
+            let mut v1: BrandedVec<'_, i32> = BrandedVec::new();
+            v1.push(1);
+            v1.push(2);
+
+            let v2 = v1.clone_with_token(&token);
+
+            assert_eq!(v1.len(), 2);
+            assert_eq!(v2.len(), 2);
+            assert_eq!(*v2.borrow(&token, 0), 1);
+            assert_eq!(*v2.borrow(&token, 1), 2);
+
+            // Mutation of v1 shouldn't affect v2
+            *v1.borrow_mut(&mut token, 0) = 10;
+            assert_eq!(*v1.borrow(&token, 0), 10);
+            assert_eq!(*v2.borrow(&token, 0), 1);
         });
     }
 }
