@@ -14,13 +14,14 @@
 //! - **SWAR (SIMD Within A Register)**: Uses `u64` operations to check 8 slots in parallel.
 //! - **GhostToken Gating**: Values are wrapped in `GhostCell`, ensuring zero-cost safety.
 
-use core::hash::{Hash, Hasher, BuildHasher};
+use crate::GhostCell;
+use core::hash::{BuildHasher, Hash, Hasher};
 use core::mem::MaybeUninit;
-use std::collections::hash_map::RandomState;
-use crate::{GhostCell, GhostToken};
 use std::alloc::{self, Layout};
+use core::borrow::Borrow;
+use std::collections::hash_map::RandomState;
+// use std::marker::PhantomData;
 use std::ptr::NonNull;
-use std::marker::PhantomData;
 
 // Control byte constants
 const EMPTY: u8 = 0xFF;
@@ -157,7 +158,7 @@ where
     }
 
     #[inline]
-    fn hash(&self, key: &K) -> (usize, u8) {
+    fn hash<Q: ?Sized + Hash>(&self, key: &Q) -> (usize, u8) {
         let mut hasher = self.hash_builder.build_hasher();
         key.hash(&mut hasher);
         let hash = hasher.finish();
@@ -173,7 +174,10 @@ where
     /// Finds the slot for a key. Returns (index, true) if found, (index, false) if not found.
     /// If not found, index is the insertion slot (first Empty or Deleted).
     #[inline]
-    fn find_slot(&self, key: &K, h1: usize, h2: u8) -> (usize, bool) {
+    fn find_slot<Q: ?Sized + Eq>(&self, key: &Q, h1: usize, h2: u8) -> (usize, bool)
+    where
+        K: Borrow<Q>,
+    {
         if self.capacity == 0 {
             return (0, false);
         }
@@ -213,10 +217,10 @@ where
                     let slot_idx = (idx + trailing as usize) & mask;
 
                     unsafe {
-                         let k = self.keys.get_unchecked(slot_idx).assume_init_ref();
-                         if *k == *key {
-                             return (slot_idx, true);
-                         }
+                        let k = self.keys.get_unchecked(slot_idx).assume_init_ref();
+                        if k.borrow() == key {
+                            return (slot_idx, true);
+                        }
                     }
 
                     // Clear lowest set bit
@@ -241,11 +245,11 @@ where
 
             // Check for deleted slots to remember the first one
             if first_deleted.is_none() {
-                 let deleted_mask = match_byte(group_word, DELETED);
-                 if deleted_mask != 0 {
-                     let trailing = deleted_mask.trailing_zeros() / 8;
-                     first_deleted = Some((idx + trailing as usize) & mask);
-                 }
+                let deleted_mask = match_byte(group_word, DELETED);
+                if deleted_mask != 0 {
+                    let trailing = deleted_mask.trailing_zeros() / 8;
+                    first_deleted = Some((idx + trailing as usize) & mask);
+                }
             }
 
             // Quadratic probing
@@ -255,23 +259,38 @@ where
 
             // Safety break for full table (should not happen if grown correctly)
             if probes > self.capacity {
-                 // If we probed the whole table and found nothing, return failure or first deleted.
-                 return match first_deleted {
-                     Some(d) => (d, false),
-                     None => (0, false), // Should panic or be handled, but (0, false) signals insert at 0 if unchecked
-                 };
+                // If we probed the whole table and found nothing, return failure or first deleted.
+                return match first_deleted {
+                    Some(d) => (d, false),
+                    None => (0, false), // Should panic or be handled, but (0, false) signals insert at 0 if unchecked
+                };
             }
         }
     }
 
     #[inline]
-    pub fn get<'a>(&'a self, token: &'a GhostToken<'brand>, key: &K) -> Option<&'a V> {
-        if self.capacity == 0 { return None; }
+    pub fn get<'a, Q: ?Sized + Hash + Eq, Token>(
+        &'a self,
+        token: &'a Token,
+        key: &Q,
+    ) -> Option<&'a V>
+    where
+        K: Borrow<Q>,
+        Token: crate::token::traits::GhostBorrow<'brand>,
+    {
+        if self.capacity == 0 {
+            return None;
+        }
         let (h1, h2) = self.hash(key);
         let (idx, found) = self.find_slot(key, h1, h2);
         if found {
             unsafe {
-                Some(self.values.get_unchecked(idx).assume_init_ref().borrow(token))
+                Some(
+                    self.values
+                        .get_unchecked(idx)
+                        .assume_init_ref()
+                        .borrow(token),
+                )
             }
         } else {
             None
@@ -279,13 +298,28 @@ where
     }
 
     #[inline]
-    pub fn get_mut<'a>(&'a self, token: &'a mut GhostToken<'brand>, key: &K) -> Option<&'a mut V> {
-        if self.capacity == 0 { return None; }
+    pub fn get_mut<'a, Q: ?Sized + Hash + Eq, Token>(
+        &'a self,
+        token: &'a mut Token,
+        key: &Q,
+    ) -> Option<&'a mut V>
+    where
+        K: Borrow<Q>,
+        Token: crate::token::traits::GhostBorrowMut<'brand>,
+    {
+        if self.capacity == 0 {
+            return None;
+        }
         let (h1, h2) = self.hash(key);
         let (idx, found) = self.find_slot(key, h1, h2);
         if found {
             unsafe {
-                Some(self.values.get_unchecked(idx).assume_init_ref().borrow_mut(token))
+                Some(
+                    self.values
+                        .get_unchecked(idx)
+                        .assume_init_ref()
+                        .borrow_mut(token),
+                )
             }
         } else {
             None
@@ -293,14 +327,20 @@ where
     }
 
     #[inline]
-    pub fn contains_key(&self, key: &K) -> bool {
-        if self.capacity == 0 { return false; }
+    pub fn contains_key<Q: ?Sized + Hash + Eq>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        if self.capacity == 0 {
+            return false;
+        }
         let (h1, h2) = self.hash(key);
         self.find_slot(key, h1, h2).1
     }
 
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        if self.capacity == 0 || self.items_count >= self.capacity * 7 / 8 { // Load factor 0.875
+        if self.capacity == 0 || self.items_count >= self.capacity * 7 / 8 {
+            // Load factor 0.875
             let new_cap = (self.capacity * 2).max(8);
             self.grow(new_cap);
         }
@@ -325,7 +365,9 @@ where
                 let was_deleted = *ctrl_byte == DELETED;
 
                 self.keys.get_unchecked_mut(idx).write(key);
-                self.values.get_unchecked_mut(idx).write(GhostCell::new(value));
+                self.values
+                    .get_unchecked_mut(idx)
+                    .write(GhostCell::new(value));
                 self.ctrl[idx] = h2;
                 if idx < GROUP_WIDTH {
                     self.ctrl[self.capacity + idx] = h2;
@@ -340,8 +382,13 @@ where
         }
     }
 
-    pub fn remove(&mut self, key: &K) -> Option<V> {
-        if self.capacity == 0 { return None; }
+    pub fn remove<Q: ?Sized + Hash + Eq>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        if self.capacity == 0 {
+            return None;
+        }
         let (h1, h2) = self.hash(key);
         let (idx, found) = self.find_slot(key, h1, h2);
 
@@ -392,7 +439,8 @@ where
 
         // Rehash
         for i in 0..old_cap {
-            if old_ctrl[i] & 0x80 == 0 { // Is occupied (0..127)
+            if old_ctrl[i] & 0x80 == 0 {
+                // Is occupied (0..127)
                 unsafe {
                     let key = old_keys.get_unchecked(i).assume_init_read();
                     let val = old_values.get_unchecked(i).assume_init_read();
@@ -418,10 +466,10 @@ where
 
             let empty_mask = match_byte(group_word, EMPTY);
             if empty_mask != 0 {
-                 let trailing = empty_mask.trailing_zeros() / 8;
-                 let empty_idx = (idx + trailing as usize) & mask;
+                let trailing = empty_mask.trailing_zeros() / 8;
+                let empty_idx = (idx + trailing as usize) & mask;
 
-                 unsafe {
+                unsafe {
                     self.keys.get_unchecked_mut(empty_idx).write(key);
                     self.values.get_unchecked_mut(empty_idx).write(value);
                     self.ctrl[empty_idx] = h2;
@@ -440,21 +488,23 @@ where
     }
 
     pub fn clear(&mut self) {
-        if self.len == 0 { return; }
+        if self.len == 0 {
+            return;
+        }
         for i in 0..self.capacity {
-             if self.ctrl[i] & 0x80 == 0 {
-                 unsafe {
-                     self.keys.get_unchecked_mut(i).assume_init_drop();
-                     self.values.get_unchecked_mut(i).assume_init_drop();
-                 }
-             }
-             self.ctrl[i] = EMPTY;
+            if self.ctrl[i] & 0x80 == 0 {
+                unsafe {
+                    self.keys.get_unchecked_mut(i).assume_init_drop();
+                    self.values.get_unchecked_mut(i).assume_init_drop();
+                }
+            }
+            self.ctrl[i] = EMPTY;
         }
         // Restore padding
         for i in 0..GROUP_WIDTH {
-             if i < self.ctrl.len() && self.capacity > 0 {
-                  self.ctrl[self.capacity + i] = EMPTY;
-             }
+            if i < self.ctrl.len() && self.capacity > 0 {
+                self.ctrl[self.capacity + i] = EMPTY;
+            }
         }
 
         self.len = 0;
@@ -464,10 +514,10 @@ where
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.len + additional;
         if needed > self.capacity * 7 / 8 {
-             let new_cap = (needed * 8 / 7).next_power_of_two().max(8);
-             if new_cap > self.capacity {
-                 self.grow(new_cap);
-             }
+            let new_cap = (needed * 8 / 7).next_power_of_two().max(8);
+            if new_cap > self.capacity {
+                self.grow(new_cap);
+            }
         }
     }
 
@@ -475,37 +525,52 @@ where
 
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         // Iterate only up to capacity, ignore padding
-        self.ctrl[0..self.capacity].iter().enumerate().filter_map(move |(i, &c)| {
-            if c & 0x80 == 0 {
-                unsafe { Some(self.keys.get_unchecked(i).assume_init_ref()) }
-            } else {
-                None
-            }
-        })
+        self.ctrl[0..self.capacity]
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, &c)| {
+                if c & 0x80 == 0 {
+                    unsafe { Some(self.keys.get_unchecked(i).assume_init_ref()) }
+                } else {
+                    None
+                }
+            })
     }
 
-    pub fn values<'a>(&'a self, token: &'a GhostToken<'brand>) -> impl Iterator<Item = &'a V> {
-        self.ctrl[0..self.capacity].iter().enumerate().filter_map(move |(i, &c)| {
-            if c & 0x80 == 0 {
-                unsafe {
-                    Some(self.values.get_unchecked(i).assume_init_ref().borrow(token))
+    pub fn values<'a, Token>(
+        &'a self,
+        token: &'a Token,
+    ) -> impl Iterator<Item = &'a V> + use<'a, 'brand, K, V, S, Token>
+    where
+        Token: crate::token::traits::GhostBorrow<'brand>,
+    {
+        self.ctrl[0..self.capacity]
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, &c)| {
+                if c & 0x80 == 0 {
+                    unsafe { Some(self.values.get_unchecked(i).assume_init_ref().borrow(token)) }
+                } else {
+                    None
                 }
-            } else {
-                None
-            }
-        })
+            })
     }
 
     /// Applies `f` to all entries in the map, allowing mutation of values.
-    pub fn for_each_mut<F>(&self, token: &mut GhostToken<'brand>, mut f: F)
+    pub fn for_each_mut<F, Token>(&self, token: &mut Token, mut f: F)
     where
         F: FnMut(&K, &mut V),
+        Token: crate::token::traits::GhostBorrowMut<'brand>,
     {
         for i in 0..self.capacity {
             if self.ctrl[i] & 0x80 == 0 {
                 unsafe {
                     let k = self.keys.get_unchecked(i).assume_init_ref();
-                    let v = self.values.get_unchecked(i).assume_init_ref().borrow_mut(token);
+                    let v = self
+                        .values
+                        .get_unchecked(i)
+                        .assume_init_ref()
+                        .borrow_mut(token);
                     f(k, v);
                 }
             }
@@ -513,7 +578,10 @@ where
     }
 
     /// Returns a mutable iterator over the map entries.
-    pub fn iter_mut<'a>(&'a self, token: &'a mut GhostToken<'brand>) -> IterMut<'a, 'brand, K, V> {
+    pub fn iter_mut<'a, Token>(&'a self, token: &'a mut Token) -> IterMut<'a, 'brand, K, V, Token>
+    where
+        Token: crate::token::traits::GhostBorrowMut<'brand>,
+    {
         IterMut {
             ctrl: &self.ctrl,
             keys: &self.keys,
@@ -526,16 +594,19 @@ where
 }
 
 /// Mutable iterator over the map entries.
-pub struct IterMut<'a, 'brand, K, V> {
+pub struct IterMut<'a, 'brand, K, V, Token> {
     ctrl: &'a [u8],
     keys: &'a [MaybeUninit<K>],
     values: &'a [MaybeUninit<GhostCell<'brand, V>>],
-    token: &'a mut GhostToken<'brand>,
+    token: &'a mut Token,
     index: usize,
     items_left: usize,
 }
 
-impl<'a, 'brand, K, V> Iterator for IterMut<'a, 'brand, K, V> {
+impl<'a, 'brand, K, V, Token> Iterator for IterMut<'a, 'brand, K, V, Token>
+where
+    Token: crate::token::traits::GhostBorrowMut<'brand>,
+{
     type Item = (&'a K, &'a mut V);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -560,7 +631,7 @@ impl<'a, 'brand, K, V> Iterator for IterMut<'a, 'brand, K, V> {
                     let cell = self.values.get_unchecked(i).assume_init_ref();
 
                     // SAFETY:
-                    // 1. We hold &'a mut GhostToken.
+                    // 1. We hold &'a mut Token.
                     // 2. We yield unique elements because 'i' increments.
                     // 3. We use as_mut_ptr to get *mut V, then lift to &'a mut V.
                     //    This extends lifetime from self.token reborrow to 'a.
@@ -577,8 +648,14 @@ impl<'a, 'brand, K, V> Iterator for IterMut<'a, 'brand, K, V> {
     }
 }
 
-impl<'a, 'brand, K, V> ExactSizeIterator for IterMut<'a, 'brand, K, V> {}
-impl<'a, 'brand, K, V> std::iter::FusedIterator for IterMut<'a, 'brand, K, V> {}
+impl<'a, 'brand, K, V, Token> ExactSizeIterator for IterMut<'a, 'brand, K, V, Token> where
+    Token: crate::token::traits::GhostBorrowMut<'brand>,
+{
+}
+impl<'a, 'brand, K, V, Token> std::iter::FusedIterator for IterMut<'a, 'brand, K, V, Token> where
+    Token: crate::token::traits::GhostBorrowMut<'brand>,
+{
+}
 
 impl<'brand, K, V, S> Drop for BrandedHashMap<'brand, K, V, S> {
     fn drop(&mut self) {
@@ -596,7 +673,9 @@ impl<'brand, K, V, S> Drop for BrandedHashMap<'brand, K, V, S> {
 }
 
 impl<'brand, K, V, S> Default for BrandedHashMap<'brand, K, V, S>
-where K: Eq + Hash, S: BuildHasher + Default
+where
+    K: Eq + Hash,
+    S: BuildHasher + Default,
 {
     fn default() -> Self {
         Self::with_capacity_and_hasher(0, S::default())
@@ -607,15 +686,23 @@ where K: Eq + Hash, S: BuildHasher + Default
 use crate::collections::{BrandedCollection, ZeroCopyMapOps};
 
 impl<'brand, K, V, S> BrandedCollection<'brand> for BrandedHashMap<'brand, K, V, S> {
-    fn len(&self) -> usize { self.len }
-    fn is_empty(&self) -> bool { self.len == 0 }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 impl<'brand, K, V, S> ZeroCopyMapOps<'brand, K, V> for BrandedHashMap<'brand, K, V, S>
-where K: Eq + Hash, S: BuildHasher
+where
+    K: Eq + Hash,
+    S: BuildHasher,
 {
-    fn find_ref<'a, F>(&'a self, token: &'a GhostToken<'brand>, f: F) -> Option<(&'a K, &'a V)>
-    where F: Fn(&K, &V) -> bool
+    fn find_ref<'a, F, Token>(&'a self, token: &'a Token, f: F) -> Option<(&'a K, &'a V)>
+    where
+        F: Fn(&K, &V) -> bool,
+        Token: crate::token::traits::GhostBorrow<'brand>,
     {
         for i in 0..self.capacity {
             if self.ctrl[i] & 0x80 == 0 {
@@ -631,24 +718,30 @@ where K: Eq + Hash, S: BuildHasher
         None
     }
 
-    fn any_ref<F>(&self, token: &GhostToken<'brand>, f: F) -> bool
-    where F: Fn(&K, &V) -> bool
+    fn any_ref<F, Token>(&self, token: &Token, f: F) -> bool
+    where
+        F: Fn(&K, &V) -> bool,
+        Token: crate::token::traits::GhostBorrow<'brand>,
     {
-         self.find_ref(token, f).is_some()
+        self.find_ref(token, f).is_some()
     }
 
-    fn all_ref<F>(&self, token: &GhostToken<'brand>, f: F) -> bool
-    where F: Fn(&K, &V) -> bool
+    fn all_ref<F, Token>(&self, token: &Token, f: F) -> bool
+    where
+        F: Fn(&K, &V) -> bool,
+        Token: crate::token::traits::GhostBorrow<'brand>,
     {
-        if self.is_empty() { return true; }
+        if self.is_empty() {
+            return true;
+        }
         for i in 0..self.capacity {
             if self.ctrl[i] & 0x80 == 0 {
                 unsafe {
-                     let k = self.keys.get_unchecked(i).assume_init_ref();
-                     let v = self.values.get_unchecked(i).assume_init_ref().borrow(token);
-                     if !f(k, v) {
-                         return false;
-                     }
+                    let k = self.keys.get_unchecked(i).assume_init_ref();
+                    let v = self.values.get_unchecked(i).assume_init_ref().borrow(token);
+                    if !f(k, v) {
+                        return false;
+                    }
                 }
             }
         }
@@ -670,7 +763,8 @@ impl<'brand, K, V> Iterator for IntoIter<'brand, K, V> {
     type Item = (K, V);
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.index < self.capacity { // Only up to capacity
+        while self.index < self.capacity {
+            // Only up to capacity
             let i = self.index;
             self.index += 1;
             if self.ctrl[i] & 0x80 == 0 {
@@ -689,14 +783,14 @@ impl<'brand, K, V> Iterator for IntoIter<'brand, K, V> {
 impl<'brand, K, V> Drop for IntoIter<'brand, K, V> {
     fn drop(&mut self) {
         while self.index < self.capacity {
-             let i = self.index;
-             self.index += 1;
-             if self.ctrl[i] & 0x80 == 0 {
-                 unsafe {
-                     self.keys.get_unchecked_mut(i).assume_init_drop();
-                     self.values.get_unchecked_mut(i).assume_init_drop();
-                 }
-             }
+            let i = self.index;
+            self.index += 1;
+            if self.ctrl[i] & 0x80 == 0 {
+                unsafe {
+                    self.keys.get_unchecked_mut(i).assume_init_drop();
+                    self.values.get_unchecked_mut(i).assume_init_drop();
+                }
+            }
         }
     }
 }
@@ -717,7 +811,12 @@ impl<'brand, K, V, S> IntoIterator for BrandedHashMap<'brand, K, V, S> {
         self.len = 0;
 
         IntoIter {
-            ctrl, keys, values, index: 0, len, capacity
+            ctrl,
+            keys,
+            values,
+            index: 0,
+            len,
+            capacity,
         }
     }
 }
@@ -748,88 +847,101 @@ where
     }
 }
 
-    /// Tests for zero-copy operations and advanced features.
-    #[cfg(test)]
-    mod zero_copy_tests {
-        use super::*;
-        use crate::GhostToken;
+/// Tests for zero-copy operations and advanced features.
+#[cfg(test)]
+mod zero_copy_tests {
+    use super::*;
+    use crate::GhostToken;
 
-        #[test]
-        fn test_zero_copy_map_operations() {
-            GhostToken::new(|token| {
-                let mut map = BrandedHashMap::new();
-                map.insert("key1", 1);
-                map.insert("key2", 2);
-                map.insert("key3", 3);
+    #[test]
+    fn test_zero_copy_map_operations() {
+        GhostToken::new(|token| {
+            let mut map = BrandedHashMap::new();
+            map.insert("key1", 1);
+            map.insert("key2", 2);
+            map.insert("key3", 3);
 
-                // Test find_ref
-                let found = map.find_ref(&token, |k, v| *k == "key2" && *v == 2);
-                assert_eq!(found, Some((&"key2", &2)));
+            // Test find_ref
+            let found = map.find_ref(&token, |k, v| *k == "key2" && *v == 2);
+            assert_eq!(found, Some((&"key2", &2)));
 
-                let not_found = map.find_ref(&token, |k, _| *k == "nonexistent");
-                assert_eq!(not_found, None);
+            let not_found = map.find_ref(&token, |k, _| *k == "nonexistent");
+            assert_eq!(not_found, None);
 
-                // Test any_ref
-                assert!(map.any_ref(&token, |_, v| *v > 2));
-                assert!(!map.any_ref(&token, |_, v| *v > 10));
+            // Test any_ref
+            assert!(map.any_ref(&token, |_, v| *v > 2));
+            assert!(!map.any_ref(&token, |_, v| *v > 10));
 
-                // Test all_ref
-                assert!(map.all_ref(&token, |_, v| *v > 0));
-                assert!(!map.all_ref(&token, |_, v| *v > 1));
-            });
-        }
-
-        #[test]
-        fn test_zero_copy_map_empty() {
-            GhostToken::new(|token| {
-                let map: BrandedHashMap<&str, i32> = BrandedHashMap::new();
-
-                assert_eq!(map.find_ref(&token, |_, _| true), None);
-                assert!(!map.any_ref(&token, |_, _| true));
-                assert!(map.all_ref(&token, |_, _| false)); // vacuously true
-            });
-        }
-
-        #[test]
-        fn test_zero_copy_map_single_entry() {
-            GhostToken::new(|token| {
-                let mut map = BrandedHashMap::new();
-                map.insert("single", 42);
-
-                assert_eq!(map.find_ref(&token, |k, v| *k == "single" && *v == 42), Some((&"single", &42)));
-                assert!(map.any_ref(&token, |k, v| *k == "single" && *v == 42));
-                assert!(map.all_ref(&token, |k, v| *k == "single" && *v == 42));
-            });
-        }
-
-        #[test]
-        fn test_zero_copy_map_collision_handling() {
-            GhostToken::new(|token| {
-                let mut map = BrandedHashMap::new();
-
-                // Insert entries that might collide
-                map.insert("key1", 1);
-                map.insert("key2", 2);
-                map.insert("key3", 3);
-
-                // All should be findable despite potential collisions
-                assert!(map.find_ref(&token, |k, v| *k == "key1" && *v == 1).is_some());
-                assert!(map.find_ref(&token, |k, v| *k == "key2" && *v == 2).is_some());
-                assert!(map.find_ref(&token, |k, v| *k == "key3" && *v == 3).is_some());
-
-                // Test removal and tombstone handling
-                assert_eq!(map.remove(&"key2"), Some(2));
-                assert_eq!(map.find_ref(&token, |k, _| *k == "key2"), None);
-
-                // Other entries should still be accessible
-                assert!(map.find_ref(&token, |k, v| *k == "key1" && *v == 1).is_some());
-                assert!(map.find_ref(&token, |k, v| *k == "key3" && *v == 3).is_some());
-            });
-        }
+            // Test all_ref
+            assert!(map.all_ref(&token, |_, v| *v > 0));
+            assert!(!map.all_ref(&token, |_, v| *v > 1));
+        });
     }
 
-    #[cfg(test)]
-    mod tests {
+    #[test]
+    fn test_zero_copy_map_empty() {
+        GhostToken::new(|token| {
+            let map: BrandedHashMap<&str, i32> = BrandedHashMap::new();
+
+            assert_eq!(map.find_ref(&token, |_, _| true), None);
+            assert!(!map.any_ref(&token, |_, _| true));
+            assert!(map.all_ref(&token, |_, _| false)); // vacuously true
+        });
+    }
+
+    #[test]
+    fn test_zero_copy_map_single_entry() {
+        GhostToken::new(|token| {
+            let mut map = BrandedHashMap::new();
+            map.insert("single", 42);
+
+            assert_eq!(
+                map.find_ref(&token, |k, v| *k == "single" && *v == 42),
+                Some((&"single", &42))
+            );
+            assert!(map.any_ref(&token, |k, v| *k == "single" && *v == 42));
+            assert!(map.all_ref(&token, |k, v| *k == "single" && *v == 42));
+        });
+    }
+
+    #[test]
+    fn test_zero_copy_map_collision_handling() {
+        GhostToken::new(|token| {
+            let mut map = BrandedHashMap::new();
+
+            // Insert entries that might collide
+            map.insert("key1", 1);
+            map.insert("key2", 2);
+            map.insert("key3", 3);
+
+            // All should be findable despite potential collisions
+            assert!(map
+                .find_ref(&token, |k, v| *k == "key1" && *v == 1)
+                .is_some());
+            assert!(map
+                .find_ref(&token, |k, v| *k == "key2" && *v == 2)
+                .is_some());
+            assert!(map
+                .find_ref(&token, |k, v| *k == "key3" && *v == 3)
+                .is_some());
+
+            // Test removal and tombstone handling
+            assert_eq!(map.remove(&"key2"), Some(2));
+            assert_eq!(map.find_ref(&token, |k, _| *k == "key2"), None);
+
+            // Other entries should still be accessible
+            assert!(map
+                .find_ref(&token, |k, v| *k == "key1" && *v == 1)
+                .is_some());
+            assert!(map
+                .find_ref(&token, |k, v| *k == "key3" && *v == 3)
+                .is_some());
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
     use super::*;
     use crate::GhostToken;
 
@@ -900,6 +1012,23 @@ where
             }
 
             assert_eq!(*map.get(&token, &"a").unwrap(), 101);
+        });
+    }
+
+    #[test]
+    fn branded_hash_map_borrow_lookup() {
+        GhostToken::new(|mut token| {
+            let mut map = BrandedHashMap::new();
+            map.insert("a".to_string(), 1);
+
+            // Lookup with &str
+            assert_eq!(*map.get(&token, "a").unwrap(), 1);
+            assert!(map.contains_key("a"));
+
+            // Remove with &str
+            let removed = map.remove("a");
+            assert_eq!(removed, Some(1));
+            assert!(map.is_empty());
         });
     }
 }

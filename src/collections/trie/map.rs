@@ -1,11 +1,13 @@
-use std::vec::Vec;
-use std::boxed::Box;
+// use core::cmp::min;
 use core::marker::PhantomData;
-use core::cmp::min;
+// use std::boxed::Box;
+// use std::ptr::NonNull;
+use std::vec::Vec;
 
-use crate::{GhostToken, GhostCell};
-use crate::collections::{BrandedVec, BrandedCollection, ZeroCopyMapOps};
-use super::node::{Node, NodeSlot};
+use super::node::{Node, NodePrefix, NodeSlot};
+use crate::collections::{BrandedCollection, BrandedVec, ZeroCopyMapOps};
+use crate::GhostBorrow;
+use crate::GhostBorrowMut;
 
 /// A high-performance Radix Trie Map (Prefix Tree) optimized for branded usage.
 ///
@@ -84,7 +86,11 @@ impl<'brand, K, V> BrandedRadixTrieMap<'brand, K, V> {
                 }
             };
 
-            self.free_head = if next_free == usize::MAX { None } else { Some(next_free) };
+            self.free_head = if next_free == usize::MAX {
+                None
+            } else {
+                Some(next_free)
+            };
 
             unsafe {
                 let slot_ptr = self.nodes.inner.as_mut_ptr().add(idx) as *mut NodeSlot<V>;
@@ -104,26 +110,34 @@ impl<'brand, K, V> BrandedRadixTrieMap<'brand, K, V> {
         self.free_head = Some(idx);
 
         unsafe {
-             let slot_ptr = self.nodes.inner.as_mut_ptr().add(idx) as *mut NodeSlot<V>;
-             *slot_ptr = NodeSlot::Free(next);
+            let slot_ptr = self.nodes.inner.as_mut_ptr().add(idx) as *mut NodeSlot<V>;
+            *slot_ptr = NodeSlot::Free(next);
         }
     }
 
     /// Internal DFS traversal that passes constructed keys to a callback.
     /// Returns false if traversal was stopped by callback (callback returned false).
-    fn traverse_dfs<F>(&self, token: &GhostToken<'brand>, node_idx: usize, key_buf: &mut Vec<u8>, f: &mut F) -> bool
-    where F: FnMut(&[u8], &V) -> bool
+    fn traverse_dfs<F, Token>(
+        &self,
+        token: &Token,
+        node_idx: usize,
+        key_buf: &mut Vec<u8>,
+        f: &mut F,
+    ) -> bool
+    where
+        F: FnMut(&[u8], &V) -> bool,
+        Token: GhostBorrow<'brand>,
     {
         let slot = self.nodes.get(token, node_idx).expect("Corrupted");
         if let NodeSlot::Occupied(node) = slot {
-            key_buf.extend_from_slice(&node.prefix);
+            key_buf.extend_from_slice(node.prefix.as_slice());
 
             // Process value
             if let Some(val) = &node.value {
-                 if !f(key_buf, val) {
-                     key_buf.truncate(key_buf.len() - node.prefix.len());
-                     return false;
-                 }
+                if !f(key_buf, val) {
+                    key_buf.truncate(key_buf.len() - node.prefix.len());
+                    return false;
+                }
             }
 
             // Process children
@@ -141,14 +155,27 @@ impl<'brand, K, V> BrandedRadixTrieMap<'brand, K, V> {
         }
     }
 
+    /// Returns an iterator over the map.
+    pub fn iter<'a, Token>(&'a self, token: &'a Token) -> impl Iterator<Item = (crate::alloc::BrandedRc<'brand, BrandedVec<'brand, u8>>, &'a V)> + use<'a, 'brand, K, V, Token>
+    where
+        Token: GhostBorrow<'brand>,
+    {
+        super::iter::Iter::new(self, token)
+    }
+
     /// Iterates over all elements, passing the key (as slice) and value to the closure.
     /// This avoids allocating a new Vec for each key.
-    pub fn for_each<F>(&self, token: &GhostToken<'brand>, mut f: F)
-    where F: FnMut(&[u8], &V)
+    pub fn for_each<F, Token>(&self, token: &Token, mut f: F)
+    where
+        F: FnMut(&[u8], &V),
+        Token: GhostBorrow<'brand>,
     {
         if let Some(root) = self.root {
             let mut key_buf: Vec<u8> = Vec::new();
-            let mut wrapper = |k: &[u8], v: &V| { f(k, v); true };
+            let mut wrapper = |k: &[u8], v: &V| {
+                f(k, v);
+                true
+            };
             self.traverse_dfs(token, root, &mut key_buf, &mut wrapper);
         }
     }
@@ -159,12 +186,15 @@ where
     K: AsRef<[u8]>,
 {
     /// Inserts a key-value pair into the map.
-    pub fn insert(&mut self, token: &mut GhostToken<'brand>, key: K, value: V) -> Option<V> {
+    pub fn insert<Token>(&mut self, token: &mut Token, key: K, value: V) -> Option<V>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         let key_bytes = key.as_ref();
 
         if self.root.is_none() {
             let mut node = Node::new_with_value(value);
-            node.prefix = Box::from(key_bytes);
+            node.prefix = NodePrefix::new(key_bytes);
             self.root = Some(self.alloc_node(node));
             self.len += 1;
             return None;
@@ -176,9 +206,12 @@ where
         loop {
             // Peek at the node
             let (common_len, prefix_len) = {
-                let slot = self.nodes.get(token, curr_idx).expect("Node index out of bounds");
+                let slot = self
+                    .nodes
+                    .get(token, curr_idx)
+                    .expect("Node index out of bounds");
                 if let NodeSlot::Occupied(node) = slot {
-                    let common = common_prefix_len(&key_bytes[key_offset..], &node.prefix);
+                    let common = common_prefix_len(&key_bytes[key_offset..], node.prefix.as_slice());
                     (common, node.prefix.len())
                 } else {
                     panic!("Corrupted trie: pointing to free slot");
@@ -190,13 +223,25 @@ where
                 let (old_value, old_children, old_prefix) = {
                     let slot = self.nodes.get_mut(token, curr_idx).unwrap();
                     if let NodeSlot::Occupied(node) = slot {
-                        (node.value.take(), core::mem::take(&mut node.children), core::mem::take(&mut node.prefix))
-                    } else { unreachable!() }
+                        (
+                            node.value.take(),
+                            core::mem::take(&mut node.children),
+                            core::mem::take(&mut node.prefix),
+                        )
+                    } else {
+                        unreachable!()
+                    }
                 };
 
-                let suffix = &old_prefix[common_len..];
+                // We took old_prefix (NodePrefix). We need to split it.
+                // NodePrefix doesn't support easy splitting without access to inner data.
+                // But we can get slice.
+                // The issue: old_prefix is now owned by us.
+                let old_prefix_slice = old_prefix.as_slice();
+
+                let suffix = &old_prefix_slice[common_len..];
                 let mut new_child = Node::new();
-                new_child.prefix = Box::from(suffix);
+                new_child.prefix = NodePrefix::new(suffix);
                 new_child.value = old_value;
                 new_child.children = old_children;
 
@@ -205,21 +250,23 @@ where
                 // Update current
                 let slot = self.nodes.get_mut(token, curr_idx).unwrap();
                 if let NodeSlot::Occupied(node) = slot {
-                    node.prefix = Box::from(&old_prefix[..common_len]);
+                    node.prefix = NodePrefix::new(&old_prefix_slice[..common_len]);
                     node.add_child(suffix[0], new_child_idx);
 
                     let remaining_key_len = key_bytes.len() - key_offset;
                     if common_len == remaining_key_len {
-                         let old = node.value.replace(value);
-                         if old.is_none() { self.len += 1; }
-                         return old;
+                        let old = node.value.replace(value);
+                        if old.is_none() {
+                            self.len += 1;
+                        }
+                        return old;
                     }
                 }
 
                 // Add leaf
-                let rest_of_key = &key_bytes[key_offset + common_len ..];
+                let rest_of_key = &key_bytes[key_offset + common_len..];
                 let mut leaf = Node::new_with_value(value);
-                leaf.prefix = Box::from(rest_of_key);
+                leaf.prefix = NodePrefix::new(rest_of_key);
                 let leaf_idx = self.alloc_node(leaf);
 
                 let slot = self.nodes.get_mut(token, curr_idx).unwrap();
@@ -228,13 +275,14 @@ where
                 }
                 self.len += 1;
                 return None;
-
             } else if key_offset + common_len == key_bytes.len() {
                 // Match
                 let slot = self.nodes.get_mut(token, curr_idx).unwrap();
                 if let NodeSlot::Occupied(node) = slot {
                     let old = node.value.replace(value);
-                    if old.is_none() { self.len += 1; }
+                    if old.is_none() {
+                        self.len += 1;
+                    }
                     return old;
                 }
             } else {
@@ -244,7 +292,9 @@ where
                     let slot = self.nodes.get(token, curr_idx).unwrap();
                     if let NodeSlot::Occupied(node) = slot {
                         node.get_child(next_byte)
-                    } else { unreachable!() }
+                    } else {
+                        unreachable!()
+                    }
                 };
 
                 if let Some(child_idx) = child_idx_opt {
@@ -252,9 +302,9 @@ where
                     key_offset += common_len;
                     continue;
                 } else {
-                    let rest_of_key = &key_bytes[key_offset + common_len ..];
+                    let rest_of_key = &key_bytes[key_offset + common_len..];
                     let mut leaf = Node::new_with_value(value);
-                    leaf.prefix = Box::from(rest_of_key);
+                    leaf.prefix = NodePrefix::new(rest_of_key);
                     let leaf_idx = self.alloc_node(leaf);
 
                     let slot = self.nodes.get_mut(token, curr_idx).unwrap();
@@ -269,7 +319,10 @@ where
     }
 
     /// Gets a reference to the value corresponding to the key.
-    pub fn get<'a>(&'a self, token: &'a GhostToken<'brand>, key: K) -> Option<&'a V> {
+    pub fn get<'a, Token>(&'a self, token: &'a Token, key: K) -> Option<&'a V>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         if let Some(mut curr_idx) = self.root {
             let key_bytes = key.as_ref();
             let mut key_offset = 0;
@@ -279,8 +332,12 @@ where
                 if let NodeSlot::Occupied(node) = slot {
                     let prefix_len = node.prefix.len();
 
-                    if key_bytes.len() - key_offset < prefix_len { return None; }
-                    if &key_bytes[key_offset..key_offset + prefix_len] != &*node.prefix { return None; }
+                    if key_bytes.len() - key_offset < prefix_len {
+                        return None;
+                    }
+                    if &key_bytes[key_offset..key_offset + prefix_len] != node.prefix.as_slice() {
+                        return None;
+                    }
 
                     key_offset += prefix_len;
 
@@ -303,13 +360,16 @@ where
     }
 
     /// Gets a mutable reference to the value.
-    pub fn get_mut<'a>(&'a self, token: &'a mut GhostToken<'brand>, key: K) -> Option<&'a mut V> {
+    pub fn get_mut<'a, Token>(&'a self, token: &'a mut Token, key: K) -> Option<&'a mut V>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         if let Some(mut curr_idx) = self.root {
             let key_bytes = key.as_ref();
             let mut key_offset = 0;
 
             // Workaround for borrow checker limitation in loops with conditional return
-            let token_ptr = token as *mut GhostToken<'brand>;
+            let token_ptr = token as *mut Token;
 
             loop {
                 // SAFETY: We essentially re-borrow the token for each iteration.
@@ -317,26 +377,33 @@ where
                 // If we return, we return a borrow linked to 'token' (lifetime 'a), which is valid.
                 let iter_token = unsafe { &mut *token_ptr };
 
-                let slot = self.nodes.get_mut(iter_token, curr_idx).expect("Corrupted Trie");
+                let slot = self
+                    .nodes
+                    .get_mut(iter_token, curr_idx)
+                    .expect("Corrupted Trie");
 
                 if let NodeSlot::Occupied(node) = slot {
                     let p_len = node.prefix.len();
 
-                    if key_bytes.len() - key_offset < p_len { return None; }
-                    if &key_bytes[key_offset..key_offset + p_len] != &*node.prefix { return None; }
+                    if key_bytes.len() - key_offset < p_len {
+                        return None;
+                    }
+                    if &key_bytes[key_offset..key_offset + p_len] != node.prefix.as_slice() {
+                        return None;
+                    }
 
                     let next_offset = key_offset + p_len;
                     if next_offset == key_bytes.len() {
                         return node.value.as_mut();
                     } else {
-                         let next_byte = key_bytes[next_offset];
-                         if let Some(next_idx) = node.get_child(next_byte) {
-                             curr_idx = next_idx;
-                             key_offset += p_len;
-                             continue;
-                         } else {
-                             return None;
-                         }
+                        let next_byte = key_bytes[next_offset];
+                        if let Some(next_idx) = node.get_child(next_byte) {
+                            curr_idx = next_idx;
+                            key_offset += p_len;
+                            continue;
+                        } else {
+                            return None;
+                        }
                     }
                 } else {
                     return None;
@@ -347,9 +414,14 @@ where
     }
 
     /// Removes a key from the map.
-    pub fn remove(&mut self, token: &mut GhostToken<'brand>, key: K) -> Option<V> {
+    pub fn remove<Token>(&mut self, token: &mut Token, key: K) -> Option<V>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         let key_bytes = key.as_ref();
-        if self.root.is_none() { return None; }
+        if self.root.is_none() {
+            return None;
+        }
 
         let mut path = Vec::new();
         let mut curr_idx = self.root.unwrap();
@@ -360,7 +432,9 @@ where
             if let NodeSlot::Occupied(node) = slot {
                 let p_len = node.prefix.len();
 
-                if key_bytes.len() - key_offset < p_len || &key_bytes[key_offset..key_offset+p_len] != &*node.prefix {
+                if key_bytes.len() - key_offset < p_len
+                    || &key_bytes[key_offset..key_offset + p_len] != node.prefix.as_slice()
+                {
                     return None;
                 }
 
@@ -377,7 +451,9 @@ where
                 } else {
                     return None;
                 }
-            } else { return None; }
+            } else {
+                return None;
+            }
         };
 
         let target_idx = found_idx?;
@@ -386,10 +462,14 @@ where
             let slot = self.nodes.get_mut(token, target_idx).unwrap();
             if let NodeSlot::Occupied(node) = slot {
                 node.value.take()
-            } else { None }
+            } else {
+                None
+            }
         };
 
-        if old_val.is_none() { return None; }
+        if old_val.is_none() {
+            return None;
+        }
         self.len -= 1;
 
         let mut child_to_remove = target_idx;
@@ -398,7 +478,9 @@ where
             let slot = self.nodes.get(token, child_to_remove).unwrap();
             if let NodeSlot::Occupied(node) = slot {
                 node.value.is_none() && node.children.is_empty()
-            } else { false }
+            } else {
+                false
+            }
         };
 
         if is_empty_leaf {
@@ -419,17 +501,19 @@ where
         }
 
         while !path.is_empty() {
-             let is_empty_leaf = {
+            let is_empty_leaf = {
                 let slot = self.nodes.get(token, child_to_remove).unwrap();
                 if let NodeSlot::Occupied(node) = slot {
                     node.value.is_none() && node.children.is_empty()
-                } else { false }
+                } else {
+                    false
+                }
             };
 
             if is_empty_leaf {
-                 self.free_node(child_to_remove);
+                self.free_node(child_to_remove);
 
-                 if let Some((parent_idx, byte)) = path.pop() {
+                if let Some((parent_idx, byte)) = path.pop() {
                     let slot = self.nodes.get_mut(token, parent_idx).unwrap();
                     if let NodeSlot::Occupied(parent) = slot {
                         parent.remove_child(byte);
@@ -466,32 +550,36 @@ impl<'brand, K, V> BrandedCollection<'brand> for BrandedRadixTrieMap<'brand, K, 
 }
 
 impl<'brand, K, V> ZeroCopyMapOps<'brand, K, V> for BrandedRadixTrieMap<'brand, K, V>
-where K: AsRef<[u8]>,
+where
+    K: AsRef<[u8]>,
 {
-    fn find_ref<'a, F>(&'a self, _token: &'a GhostToken<'brand>, _f: F) -> Option<(&'a K, &'a V)>
+    fn find_ref<'a, F, Token>(&'a self, _token: &'a Token, _f: F) -> Option<(&'a K, &'a V)>
     where
-        F: Fn(&K, &V) -> bool
+        F: Fn(&K, &V) -> bool,
+        Token: crate::token::traits::GhostBorrow<'brand>,
     {
-         None
+        None
     }
 
-    fn any_ref<F>(&self, _token: &GhostToken<'brand>, _f: F) -> bool
+    fn any_ref<F, Token>(&self, _token: &Token, _f: F) -> bool
     where
-        F: Fn(&K, &V) -> bool
+        F: Fn(&K, &V) -> bool,
+        Token: crate::token::traits::GhostBorrow<'brand>,
     {
         if let Some(_root) = self.root {
-             // Best effort: traverse but we can't invoke f because we can't construct &K
-             // So we return false.
-             // Ideally we should panic or documentation should say "Not supported for Trie".
-             false
+            // Best effort: traverse but we can't invoke f because we can't construct &K
+            // So we return false.
+            // Ideally we should panic or documentation should say "Not supported for Trie".
+            false
         } else {
             false
         }
     }
 
-    fn all_ref<F>(&self, _token: &GhostToken<'brand>, _f: F) -> bool
+    fn all_ref<F, Token>(&self, _token: &Token, _f: F) -> bool
     where
-        F: Fn(&K, &V) -> bool
+        F: Fn(&K, &V) -> bool,
+        Token: crate::token::traits::GhostBorrow<'brand>,
     {
         true
     }
@@ -531,7 +619,7 @@ mod tests {
 
     #[test]
     fn test_branded_trie_split() {
-         GhostToken::new(|mut token| {
+        GhostToken::new(|mut token| {
             let mut map = BrandedRadixTrieMap::new();
             map.insert(&mut token, "a", 1);
             map.insert(&mut token, "ab", 2);
@@ -548,8 +636,11 @@ mod tests {
 
     #[test]
     fn test_branded_trie_iterator() {
-         use crate::collections::trie::iter::Iter;
-         GhostToken::new(|mut token| {
+        use crate::collections::trie::iter::Iter;
+        use crate::alloc::BrandedRc;
+        use crate::collections::BrandedVec;
+
+        GhostToken::new(|mut token| {
             let mut map = BrandedRadixTrieMap::new();
             map.insert(&mut token, "apple", 1);
             map.insert(&mut token, "app", 2);
@@ -557,16 +648,17 @@ mod tests {
 
             // Test iteration
             let iter = Iter::new(&map, &token);
-            let mut items: Vec<(Vec<u8>, &i32)> = iter.collect();
-            // Sort by key for deterministic check
-            items.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut items: Vec<(BrandedRc<BrandedVec<u8>>, &i32)> = iter.collect();
+            // Sort by key for deterministic check (BrandedVec doesn't impl Ord directly without token)
+            // But we can compare slices
+            items.sort_by(|a, b| a.0.as_slice(&token).cmp(b.0.as_slice(&token)));
 
             assert_eq!(items.len(), 3);
-            assert_eq!(items[0].0, b"app");
+            assert_eq!(items[0].0.as_slice(&token), b"app");
             assert_eq!(*items[0].1, 2);
-            assert_eq!(items[1].0, b"apple");
+            assert_eq!(items[1].0.as_slice(&token), b"apple");
             assert_eq!(*items[1].1, 1);
-            assert_eq!(items[2].0, b"banana");
+            assert_eq!(items[2].0.as_slice(&token), b"banana");
             assert_eq!(*items[2].1, 3);
         });
     }

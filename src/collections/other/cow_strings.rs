@@ -50,8 +50,8 @@
 //! });
 //! ```
 
-use crate::{GhostToken, GhostCell};
 use crate::collections::BrandedVec;
+use crate::token::traits::GhostBorrow;
 use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -88,7 +88,11 @@ impl<'brand> BrandedCowStrings<'brand> {
 
     /// Creates a new collection with the specified capacity.
     pub fn with_capacity(capacity: usize) -> Self {
-        let cap = if capacity < 4 { 4 } else { capacity.next_power_of_two() };
+        let cap = if capacity < 4 {
+            4
+        } else {
+            capacity.next_power_of_two()
+        };
         Self {
             strings: BrandedVec::with_capacity(capacity),
             buckets: vec![None; cap],
@@ -106,7 +110,10 @@ impl<'brand> BrandedCowStrings<'brand> {
 
     /// Helper to find a slot for a given key.
     /// Returns `Ok(index)` if found, `Err(slot_index)` if not found (where to insert).
-    fn find_slot(&self, token: &GhostToken<'brand>, s: &str, hash: u64) -> Result<usize, usize> {
+    fn find_slot<Token>(&self, token: &Token, s: &str, hash: u64) -> Result<usize, usize>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         let mask = self.buckets.len() - 1;
         let mut idx = (hash as usize) & mask;
         let mut dist = 0;
@@ -119,10 +126,9 @@ impl<'brand> BrandedCowStrings<'brand> {
                         // Potential match, verify with token
                         // SAFETY: entry.index is a valid index into self.strings
                         // because we only insert valid indices and never remove strings (append-only).
-                        if let Some(stored_cow) = self.strings.get(token, entry.index) {
-                            if stored_cow == s {
-                                return Ok(entry.index);
-                            }
+                        let stored_cow = unsafe { self.strings.get_unchecked(token, entry.index) };
+                        if stored_cow == s {
+                            return Ok(entry.index);
                         }
                     }
                 }
@@ -158,7 +164,10 @@ impl<'brand> BrandedCowStrings<'brand> {
     /// Returns the index of the inserted string.
     ///
     /// Requires `&GhostToken` to verify uniqueness against stored strings.
-    pub fn insert(&mut self, token: &GhostToken<'brand>, s: Cow<'brand, str>) -> usize {
+    pub fn insert<Token>(&mut self, token: &Token, s: Cow<'brand, str>) -> usize
+    where
+        Token: GhostBorrow<'brand>,
+    {
         let hash = self.hash_str(&s);
 
         // Check load factor (75%)
@@ -179,24 +188,44 @@ impl<'brand> BrandedCowStrings<'brand> {
     }
 
     /// Adds a borrowed string without copying.
-    pub fn insert_borrowed(&mut self, token: &GhostToken<'brand>, s: &'brand str) -> usize {
+    pub fn insert_borrowed<Token>(&mut self, token: &Token, s: &'brand str) -> usize
+    where
+        Token: GhostBorrow<'brand>,
+    {
         self.insert(token, Cow::Borrowed(s))
     }
 
     /// Adds an owned string.
-    pub fn insert_owned(&mut self, token: &GhostToken<'brand>, s: String) -> usize {
+    pub fn insert_owned<Token>(&mut self, token: &Token, s: String) -> usize
+    where
+        Token: GhostBorrow<'brand>,
+    {
         self.insert(token, Cow::Owned(s))
     }
 
     /// Gets a reference to a string by index with zero-copy access.
     #[inline(always)]
-    pub fn get<'a>(&'a self, token: &'a GhostToken<'brand>, idx: usize) -> Option<&'a Cow<'brand, str>> {
+    pub fn get<'a, Token>(
+        &'a self,
+        token: &'a Token,
+        idx: usize,
+    ) -> Option<&'a Cow<'brand, str>>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         self.strings.get(token, idx)
     }
 
     /// Gets a reference to a string by value with zero-copy lookup.
     #[inline(always)]
-    pub fn get_by_value<'a>(&'a self, token: &'a GhostToken<'brand>, value: &str) -> Option<&'a Cow<'brand, str>> {
+    pub fn get_by_value<'a, Token>(
+        &'a self,
+        token: &'a Token,
+        value: &str,
+    ) -> Option<&'a Cow<'brand, str>>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         let hash = self.hash_str(value);
         match self.find_slot(token, value, hash) {
             Ok(idx) => self.get(token, idx),
@@ -217,18 +246,25 @@ impl<'brand> BrandedCowStrings<'brand> {
     }
 
     /// Zero-copy iterator over all strings.
-    pub fn iter<'a>(&'a self, token: &'a GhostToken<'brand>) -> impl Iterator<Item = &'a Cow<'brand, str>> {
+    pub fn iter<'a, Token>(
+        &'a self,
+        token: &'a Token,
+    ) -> impl Iterator<Item = &'a Cow<'brand, str>>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         self.strings.iter(token)
     }
 
     /// Zero-copy filter operation.
-    pub fn filter_ref<'a, F>(
+    pub fn filter_ref<'a, F, Token>(
         &'a self,
-        token: &'a GhostToken<'brand>,
+        token: &'a Token,
         f: F,
     ) -> impl Iterator<Item = &'a Cow<'brand, str>> + 'a
     where
         F: Fn(&Cow<'brand, str>) -> bool + 'a,
+        Token: GhostBorrow<'brand>,
     {
         self.iter(token).filter(move |item| f(item))
     }
@@ -261,6 +297,7 @@ impl Default for BrandedCowStrings<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GhostToken;
 
     #[test]
     fn test_cow_strings_zero_copy() {
@@ -284,9 +321,7 @@ mod tests {
             assert_eq!(idx1, idx1_dup); // Same index for duplicate
 
             // Iterator works
-            let collected: Vec<&str> = strings.iter(&token)
-                .map(|cow| cow.as_ref())
-                .collect();
+            let collected: Vec<&str> = strings.iter(&token).map(|cow| cow.as_ref()).collect();
             assert_eq!(collected.len(), 3);
         });
     }
@@ -324,7 +359,8 @@ mod tests {
             assert_eq!(idx1, idx2); // Same index
 
             // Test filter operations
-            let filtered: Vec<_> = strings.filter_ref(&token, |cow| cow.len() > 4)
+            let filtered: Vec<_> = strings
+                .filter_ref(&token, |cow| cow.len() > 4)
                 .map(|cow| cow.as_ref())
                 .collect();
             assert_eq!(filtered, vec!["static", "owned", "another_static"]);
@@ -355,7 +391,10 @@ mod tests {
             // Very long strings
             let long_string = "a".repeat(10000);
             let idx = strings.insert_owned(&token, long_string.clone());
-            assert_eq!(strings.get(&token, idx).unwrap().as_ref(), long_string.as_str());
+            assert_eq!(
+                strings.get(&token, idx).unwrap().as_ref(),
+                long_string.as_str()
+            );
         });
     }
 

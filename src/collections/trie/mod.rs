@@ -4,17 +4,12 @@
 //! It uses `BrandedVec` as a node arena to ensure cache locality and
 //! supports safe interior mutability via `GhostToken`.
 
-pub mod node;
-pub mod map;
-pub mod set;
-pub mod iter;
 pub mod active;
+pub mod iter;
+pub mod map;
+pub mod node;
+pub mod set;
 
+pub use active::{ActiveRadixTrieMap, ActivateRadixTrieMap, ActiveRadixTrieSet, ActivateRadixTrieSet};
 pub use map::BrandedRadixTrieMap;
 pub use set::BrandedRadixTrieSet;
-
-// Re-export active wrappers
-pub use active::{
-    ActiveRadixTrieMap, ActivateRadixTrieMap,
-    ActiveRadixTrieSet, ActivateRadixTrieSet,
-};

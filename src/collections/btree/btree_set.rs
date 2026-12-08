@@ -2,8 +2,8 @@
 //!
 //! Implemented as a wrapper around `BrandedBTreeMap`.
 
-use crate::{GhostCell, GhostToken};
 use super::btree_map::BrandedBTreeMap;
+use crate::token::traits::GhostBorrow;
 use std::borrow::Borrow;
 
 /// A B-Tree set.
@@ -41,12 +41,13 @@ where
     }
 
     /// Returns `true` if the set contains the value.
-    pub fn contains<Q: ?Sized>(&self, value: &Q) -> bool
+    pub fn contains<Q: ?Sized, Token>(&self, token: &Token, value: &Q) -> bool
     where
         T: Borrow<Q>,
         Q: Ord,
+        Token: GhostBorrow<'brand>,
     {
-        self.map.contains_key(value)
+        self.map.contains_key_with_token(token, value)
     }
 
     /// Removes a value from the set.
@@ -60,8 +61,14 @@ where
     }
 
     /// Returns an iterator over the values in the set.
-    pub fn iter<'a>(&'a self, token: &'a GhostToken<'brand>) -> impl Iterator<Item = &'a T> + 'a {
-        self.map.iter(token).map(|(k, _)| k)
+    pub fn iter<'a, Token>(
+        &'a self,
+        token: &'a Token,
+    ) -> impl Iterator<Item = &'a T> + use<'a, 'brand, T, Token>
+    where
+        Token: GhostBorrow<'brand>,
+    {
+        self.map.keys(token)
     }
 }
 
@@ -96,8 +103,8 @@ mod tests {
             assert!(!set.insert(1));
             assert_eq!(set.len(), 1);
 
-            assert!(set.contains(&1));
-            assert!(!set.contains(&2));
+            assert!(set.contains(&token, &1));
+            assert!(!set.contains(&token, &2));
 
             assert!(set.insert(2));
             assert!(set.insert(3));
@@ -108,7 +115,7 @@ mod tests {
             assert_eq!(items, vec![1, 2, 3]);
 
             assert!(set.remove(&2));
-            assert!(!set.contains(&2));
+            assert!(!set.contains(&token, &2));
             assert_eq!(set.len(), 2);
         });
     }

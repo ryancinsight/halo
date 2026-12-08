@@ -8,8 +8,8 @@
 //! - Uses `GhostToken` to ensure safe access to the underlying storage.
 //! - Zero-copy iteration over intervals.
 
-use crate::GhostToken;
-use crate::collections::{BrandedVec, BrandedCollection};
+use crate::collections::{BrandedCollection, BrandedVec};
+use crate::token::traits::{GhostBorrow, GhostBorrowMut};
 use core::cmp::Ordering;
 use core::fmt::Debug;
 
@@ -65,9 +65,10 @@ where
     /// with existing ones, the overlapping parts of existing intervals are overwritten.
     ///
     /// Requires `&mut GhostToken` because it modifies the structure.
-    pub fn insert(&mut self, token: &mut GhostToken<'brand>, start: K, end: K, value: V)
+    pub fn insert<Token>(&mut self, token: &mut Token, start: K, end: K, value: V)
     where
         V: Clone + PartialEq,
+        Token: GhostBorrowMut<'brand>,
     {
         if start >= end {
             return;
@@ -93,7 +94,7 @@ where
             Ok(idx) => {
                 // binary_search finds *any* match. We need the first one.
                 let mut i = idx;
-                while i > 0 && slice[i-1].end > start {
+                while i > 0 && slice[i - 1].end > start {
                     i -= 1;
                 }
                 i
@@ -148,14 +149,14 @@ where
 
         // Optimize: verify if we can just update in place
         if to_remove == 1 && prefix.is_none() && suffix.is_none() {
-             // Perfect overlap replacement
-             *self.entries.borrow_mut(token, first_idx) = Interval { start, end, value };
-             return;
+            // Perfect overlap replacement
+            *self.entries.borrow_mut(token, first_idx) = Interval { start, end, value };
+            return;
         }
 
         // Generic approach: remove then insert
-        for _ in 0..to_remove {
-            self.entries.remove(first_idx);
+        if to_remove > 0 {
+            self.entries.drain(first_idx..(first_idx + to_remove));
         }
 
         // Insert new parts
@@ -169,7 +170,8 @@ where
             current_idx += 1;
         }
 
-        self.entries.insert(current_idx, Interval { start, end, value });
+        self.entries
+            .insert(current_idx, Interval { start, end, value });
         current_idx += 1;
 
         if let Some(s) = suffix {
@@ -178,7 +180,10 @@ where
     }
 
     /// Gets the value at the given point.
-    pub fn get<'a>(&'a self, token: &'a GhostToken<'brand>, point: K) -> Option<&'a V> {
+    pub fn get<'a, Token>(&'a self, token: &'a Token, point: K) -> Option<&'a V>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         let slice = self.entries.as_slice(token);
 
         match slice.binary_search_by(|entry| {
@@ -196,41 +201,51 @@ where
     }
 
     /// Iterates over all intervals.
-    pub fn iter<'a>(&'a self, token: &'a GhostToken<'brand>) -> impl Iterator<Item = &'a Interval<K, V>> + 'a {
+    pub fn iter<'a, Token>(
+        &'a self,
+        token: &'a Token,
+    ) -> impl Iterator<Item = &'a Interval<K, V>> + 'a + use<'a, 'brand, Token, K, V>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         self.entries.iter(token)
     }
 
     /// Iterates over intervals overlapping the given range `[start, end)`.
-    pub fn iter_overlaps<'a>(
+    pub fn iter_overlaps<'a, Token>(
         &'a self,
-        token: &'a GhostToken<'brand>,
+        token: &'a Token,
         start: K,
-        end: K
-    ) -> impl Iterator<Item = &'a Interval<K, V>> + 'a {
+        end: K,
+    ) -> impl Iterator<Item = &'a Interval<K, V>> + 'a + use<'a, 'brand, Token, K, V>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         // Zero-copy slicing of the iterator
         let slice = self.entries.as_slice(token);
 
         // Find start index
         let start_idx = match slice.binary_search_by(|entry| {
-             if entry.end <= start {
-                 Ordering::Less
-             } else if entry.start >= end {
-                 Ordering::Greater
-             } else {
-                 Ordering::Equal
-             }
+            if entry.end <= start {
+                Ordering::Less
+            } else if entry.start >= end {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
         }) {
             Ok(idx) => {
                 let mut i = idx;
-                while i > 0 && slice[i-1].end > start {
+                while i > 0 && slice[i - 1].end > start {
                     i -= 1;
                 }
                 i
-            },
+            }
             Err(idx) => idx,
         };
 
-        self.entries.iter(token)
+        self.entries
+            .iter(token)
             .skip(start_idx)
             .take_while(move |entry| entry.start < end)
     }

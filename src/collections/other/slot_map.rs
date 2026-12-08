@@ -9,10 +9,11 @@
 //! - Keys are branded to prevent misuse across different maps.
 //! - Generation counters prevent ABA problems when slots are reused.
 
-use crate::{GhostCell, GhostToken, BrandedVec};
+use crate::collections::BrandedCollection;
+use crate::token::traits::{GhostBorrow, GhostBorrowMut};
+use crate::{BrandedVec, GhostToken};
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
-use crate::collections::BrandedCollection;
 
 /// A key for accessing a `BrandedSlotMap`.
 ///
@@ -86,7 +87,10 @@ impl<'brand, T> BrandedSlotMap<'brand, T> {
     }
 
     /// Inserts a value into the map, returning a branded key.
-    pub fn insert(&mut self, token: &mut GhostToken<'brand>, value: T) -> SlotKey<'brand> {
+    pub fn insert<Token>(&mut self, token: &mut Token, value: T) -> SlotKey<'brand>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         self.len += 1;
 
         if self.free_head != u32::MAX {
@@ -116,7 +120,9 @@ impl<'brand, T> BrandedSlotMap<'brand, T> {
 
             let entry = Entry {
                 generation,
-                data: SlotData { value: ManuallyDrop::new(value) },
+                data: SlotData {
+                    value: ManuallyDrop::new(value),
+                },
             };
 
             self.slots.push(entry);
@@ -126,7 +132,10 @@ impl<'brand, T> BrandedSlotMap<'brand, T> {
     }
 
     /// Returns a shared reference to the value associated with the key.
-    pub fn get<'a>(&'a self, token: &'a GhostToken<'brand>, key: SlotKey<'brand>) -> Option<&'a T> {
+    pub fn get<'a, Token>(&'a self, token: &'a Token, key: SlotKey<'brand>) -> Option<&'a T>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         let idx = key.index as usize;
 
         if let Some(entry) = self.slots.get(token, idx) {
@@ -144,7 +153,14 @@ impl<'brand, T> BrandedSlotMap<'brand, T> {
     }
 
     /// Returns a mutable reference to the value associated with the key.
-    pub fn get_mut<'a>(&'a self, token: &'a mut GhostToken<'brand>, key: SlotKey<'brand>) -> Option<&'a mut T> {
+    pub fn get_mut<'a, Token>(
+        &'a self,
+        token: &'a mut Token,
+        key: SlotKey<'brand>,
+    ) -> Option<&'a mut T>
+    where
+        Token: GhostBorrowMut<'brand>,
+    {
         let idx = key.index as usize;
 
         if let Some(entry) = self.slots.get_mut(token, idx) {
@@ -181,7 +197,10 @@ impl<'brand, T> BrandedSlotMap<'brand, T> {
     }
 
     /// Returns true if the map contains the key.
-    pub fn contains_key(&self, token: &GhostToken<'brand>, key: SlotKey<'brand>) -> bool {
+    pub fn contains_key<Token>(&self, token: &Token, key: SlotKey<'brand>) -> bool
+    where
+        Token: GhostBorrow<'brand>,
+    {
         let idx = key.index as usize;
         if let Some(entry) = self.slots.get(token, idx) {
             return entry.generation == key.generation && entry.generation % 2 == 0;
@@ -197,14 +216,15 @@ impl<'brand, T> BrandedSlotMap<'brand, T> {
 
         // Iterate and drop occupied slots
         for idx in 0..self.slots.len() {
-             let entry = unsafe { self.slots.get_unchecked_mut(token, idx) };
-             if entry.generation % 2 == 0 { // Occupied (Even)
-                 unsafe {
-                     ManuallyDrop::drop(&mut entry.data.value);
-                 }
-                 // Mark free (Odd)
-                 entry.generation = entry.generation.wrapping_add(1);
-             }
+            let entry = unsafe { self.slots.get_unchecked_mut(token, idx) };
+            if entry.generation % 2 == 0 {
+                // Occupied (Even)
+                unsafe {
+                    ManuallyDrop::drop(&mut entry.data.value);
+                }
+                // Mark free (Odd)
+                entry.generation = entry.generation.wrapping_add(1);
+            }
         }
 
         // Rebuild free list
@@ -239,14 +259,20 @@ impl<'brand, T> BrandedCollection<'brand> for BrandedSlotMap<'brand, T> {
 }
 
 // Iterator
-pub struct Iter<'a, 'brand, T> {
+pub struct Iter<'a, 'brand, T, Token = GhostToken<'brand>>
+where
+    Token: GhostBorrow<'brand>,
+{
     map: &'a BrandedSlotMap<'brand, T>,
-    token: &'a GhostToken<'brand>,
+    token: &'a Token,
     index: usize,
     count: usize,
 }
 
-impl<'a, 'brand, T> Iterator for Iter<'a, 'brand, T> {
+impl<'a, 'brand, T, Token> Iterator for Iter<'a, 'brand, T, Token>
+where
+    Token: GhostBorrow<'brand>,
+{
     type Item = (SlotKey<'brand>, &'a T);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -273,7 +299,10 @@ impl<'a, 'brand, T> Iterator for Iter<'a, 'brand, T> {
 }
 
 impl<'brand, T> BrandedSlotMap<'brand, T> {
-    pub fn iter<'a>(&'a self, token: &'a GhostToken<'brand>) -> Iter<'a, 'brand, T> {
+    pub fn iter<'a, Token>(&'a self, token: &'a Token) -> Iter<'a, 'brand, T, Token>
+    where
+        Token: GhostBorrow<'brand>,
+    {
         Iter {
             map: self,
             token,
@@ -334,7 +363,7 @@ mod tests {
 
     #[test]
     fn test_slot_map_iter() {
-         GhostToken::new(|mut token| {
+        GhostToken::new(|mut token| {
             let mut map = BrandedSlotMap::new();
             let mut keys = Vec::new();
             for i in 0..10 {
@@ -348,12 +377,12 @@ mod tests {
                 count += 1;
             }
             assert_eq!(count, 10);
-         });
+        });
     }
 
     #[test]
     fn test_slot_map_clear() {
-         GhostToken::new(|mut token| {
+        GhostToken::new(|mut token| {
             let mut map = BrandedSlotMap::new();
             for i in 0..10 {
                 map.insert(&mut token, i);
@@ -368,6 +397,6 @@ mod tests {
                 map.insert(&mut token, i + 100);
             }
             assert_eq!(map.len(), 5);
-         });
+        });
     }
 }

@@ -111,26 +111,29 @@ pub mod graph;
 pub mod token;
 
 pub use alloc::BrandedArena;
-pub use cell::{GhostCell, GhostLazyCell, GhostLazyLock, GhostOnceCell, GhostUnsafeCell, RawGhostCell, GhostRefCell};
-pub use collections::{
-    BrandedVec,
-    BrandedArray,
-    BrandedVecDeque,
-    BrandedHashMap,
-    BrandedHashSet,
-    BrandedCowStrings,
-    BrandedString,
-    BrandedDoublyLinkedList,
-    BrandedIntervalMap,
-    ActivateVec,
-    ActiveVec,
-    BrandedSlice,
-    BrandedSliceMut,
-    BrandedMatrix,
-    BrandedMatrixViewMut,
+pub use cell::{
+    GhostCell, GhostLazyCell, GhostLazyLock, GhostOnceCell, GhostRefCell, GhostUnsafeCell,
+    RawGhostCell,
 };
+pub use collections::{
+    ActivateVec, ActiveDisjointSet, ActiveVec, BrandedArray, BrandedChain, BrandedCow,
+    BrandedCowStrings, BrandedDisjointSet, BrandedDoublyLinkedList, BrandedHashMap, BrandedHashSet,
+    BrandedInterner, BrandedIntervalMap, BrandedMatrix, BrandedMatrixViewMut, BrandedOsString,
+    BrandedPathBuf, BrandedSegmentTree, BrandedSegmentTreeViewMut, BrandedSlice, BrandedSliceMut,
+    BrandedSlotMap, BrandedString, BrandedVec, BrandedVecDeque, InternId, SlotKey,
+};
+pub use alloc::{BrandedRc, StaticRc};
 pub use graph::{GhostAdjacencyGraph, GhostBipartiteGraph, GhostCscGraph, GhostCsrGraph, GhostDag};
-pub use token::{GhostToken, SharedGhostToken};
+pub use token::{
+    GhostBorrow, GhostBorrowMut, GhostToken, HierarchicalGhostToken, ImmutableChild,
+    SharedGhostToken,
+};
+pub use concurrency::sync::GhostOnceLock;
+
+// TODO(ghost-stdlib): BrandedArc with hierarchical permissions and zero-sized brand markers.
+// TODO(ghost-stdlib): Lock-free GhostMutex/GhostRwLock equivalents using token-gated access.
+// TODO(ghost-stdlib): GhostCondvar/GhostBarrier for scoped synchronization with token gating.
+// TODO(ghost-stdlib): GhostMpscChannel and GhostOneshotChannel with branded payload access.
 
 // Note: std::cell::Cell is not re-exported to maintain naming consistency
 // Use GhostCell for the halo ecosystem, or import std::cell::Cell directly
@@ -147,15 +150,23 @@ const _: () = {
     // `GhostUnsafeCell` is `repr(transparent)` over `UnsafeCell<T>` (brand is a ZST),
     // therefore it must match size + alignment exactly.
     assert!(
-        mem::size_of::<GhostUnsafeCell<'static, i32>>() == mem::size_of::<core::cell::UnsafeCell<i32>>()
+        mem::size_of::<GhostUnsafeCell<'static, i32>>()
+            == mem::size_of::<core::cell::UnsafeCell<i32>>()
     );
     assert!(
-        mem::align_of::<GhostUnsafeCell<'static, i32>>() == mem::align_of::<core::cell::UnsafeCell<i32>>()
+        mem::align_of::<GhostUnsafeCell<'static, i32>>()
+            == mem::align_of::<core::cell::UnsafeCell<i32>>()
     );
 
     // `GhostCell` must remain a thin wrapper around the raw cell.
-    assert!(mem::size_of::<GhostCell<'static, i32>>() == mem::size_of::<GhostUnsafeCell<'static, i32>>());
-    assert!(mem::align_of::<GhostCell<'static, i32>>() == mem::align_of::<GhostUnsafeCell<'static, i32>>());
+    assert!(
+        mem::size_of::<GhostCell<'static, i32>>()
+            == mem::size_of::<GhostUnsafeCell<'static, i32>>()
+    );
+    assert!(
+        mem::align_of::<GhostCell<'static, i32>>()
+            == mem::align_of::<GhostUnsafeCell<'static, i32>>()
+    );
 
     // Lazy/once primitives should remain small and allocation-free (struct size).
     // These are intentionally loose upper bounds to avoid platform brittleness,
@@ -163,4 +174,5 @@ const _: () = {
     assert!(mem::size_of::<GhostOnceCell<'static, u64>>() <= mem::size_of::<usize>() * 4);
     assert!(mem::size_of::<GhostLazyCell<'static, u64>>() <= mem::size_of::<usize>() * 6);
     assert!(mem::size_of::<GhostLazyLock<'static, u64>>() <= mem::size_of::<usize>() * 6);
+    assert!(mem::size_of::<GhostOnceLock<'static, u64>>() <= mem::size_of::<usize>() * 4);
 };
