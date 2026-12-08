@@ -91,8 +91,12 @@ impl BuddyAllocator {
                     }
 
                     // Current block becomes left child
-                    // Buddy is right child
-                    let buddy_ptr = unsafe { current_ptr.add(1 << (next_order + 4)) }; // +4 because order 0 is 16 bytes (2^4)
+                    // Buddy is right child. Advance in bytes: `current_ptr`
+                    // points at a FreeBlock, so `add` on it would scale by
+                    // size_of::<FreeBlock>(), not by the block size.
+                    let buddy_ptr = unsafe {
+                        (current_ptr as *mut u8).add(1 << (next_order + 4)) as *mut FreeBlock
+                    }; // +4 because order 0 is 16 bytes (2^4)
 
                     // Add buddy to free list
                     unsafe { self.push_free_block(buddy_ptr as *mut FreeBlock, next_order); }
