@@ -3,11 +3,11 @@ use criterion::{criterion_group, criterion_main, Criterion};
 mod workloads;
 
 #[cfg(feature = "alloc-halo")]
-use halo::allocator::HaloAllocator;
+use halo::alloc::DispatchGlobalAlloc;
 
 #[cfg(feature = "alloc-halo")]
 #[global_allocator]
-static GLOBAL: HaloAllocator = HaloAllocator;
+static GLOBAL: DispatchGlobalAlloc = DispatchGlobalAlloc;
 
 #[cfg(feature = "alloc-mimalloc")]
 use mimalloc::MiMalloc;
